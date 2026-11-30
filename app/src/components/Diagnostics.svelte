@@ -3,7 +3,7 @@
   import { voiceName, voicePhase, voiceHint } from "../lib/voiceStatus";
 
   // Что работает, что нет и что с этим делать. Отчёт копируется без секретов и личных данных.
-  import { ClipboardCopy, RotateCw, CircleCheck, CircleAlert, CircleDashed } from "@lucide/svelte";
+  import { ClipboardCopy, RotateCw, CircleCheck, CircleAlert, CircleDashed, FileText } from "@lucide/svelte";
   import { app, toast, toastError } from "../lib/store.svelte";
   import { api } from "../lib/api";
 
@@ -17,7 +17,7 @@
     if (!s) return [];
     return [
       ...Object.entries(s.workers ?? {}).map(([id, w]) => ({ id, title: names[id]?.title ?? id, ok: w.state === "running",
-        text: w.error || ({ running: "Работает", repairing: "Восстанавливается", error: "Ошибка", failed: "Не запустилось" } as Record<string, string>)[w.state] || w.state, fix: names[id]?.fix ?? "" })),
+        text: w.error || ({ running: "Работает", waiting: "Ждёт микрофон", repairing: "Восстанавливается", error: "Ошибка", failed: "Не запустилось" } as Record<string, string>)[w.state] || w.state, fix: names[id]?.fix ?? "" })),
       { id: "asr", title: "Точное распознавание", ok: s.asr === "gigaam", text: s.asr === "gigaam" ? "GigaAM" : "vosk (запасное)", fix: "Установите GigaAM в «Компонентах» ниже" },
       { id: "voice", title: "Голос", ok: s.clone_ready !== false && !s.voice_status?.reason,
         text: [uiText(voiceName(s.voice)), uiText(voicePhase(s.voice_status, s.clone_ready))].filter(Boolean).join(" · "), fix: voiceHint(s.voice_status) },
@@ -46,7 +46,8 @@
     <div class="caps">{uiText("Диагностика")}</div>
     <div class="actions">
       <button class="btn sm" onclick={report}><ClipboardCopy size={14} />{uiText(" Скопировать отчёт")}</button>
-      <button class="btn sm" disabled={!app.core?.running} onclick={() => api.coreRestart().then(() => toast("Перезапускаю ядро…")).catch(toastError)}><RotateCw size={14} />{uiText(" Перезапустить ядро")}</button>
+      <button class="btn sm" disabled={!app.core?.python || app.core?.stopping} onclick={() => api.coreRestart().then(() => toast("Перезапускаю ядро…")).catch(toastError)}><RotateCw size={14} />{uiText(" Перезапустить ядро")}</button>
+      {#if app.core?.lastError}<button class="btn sm" onclick={() => api.open("logs").catch(toastError)}><FileText size={14} />{uiText("Открыть журнал ядра")}</button>{/if}
     </div>
   </div>
   {#if !app.core?.running}

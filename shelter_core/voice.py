@@ -12,6 +12,7 @@ import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -204,19 +205,40 @@ def _piper_model(name=None):
     name = name or PIPER_VOICE
     with _piper_lock:
         if _piper is None or _piper_name != name:
-            import sherpa_onnx
+            from shelter_core.setup_tool import model_complete
+
             folder = os.path.join(ROOT_DIR, "models", "piper", name)
-            onnx = next((f for f in os.listdir(folder) if f.endswith(".onnx")), None) if os.path.isdir(folder) else None
-            if onnx is None:
-                raise FileNotFoundError(f"нет голоса Piper в {folder}")
+            if not model_complete(folder, "piper"):
+                raise FileNotFoundError(f"Неполный комплект голоса Piper: {name}. Переустановите голос в «Компонентах».")
+            import sherpa_onnx
+
+            onnx = next(f for f in sorted(os.listdir(folder))
+                        if f.endswith(".onnx") and os.path.getsize(os.path.join(folder, f)) > 0)
             config = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
                 vits=sherpa_onnx.OfflineTtsVitsModelConfig(
                     model=os.path.join(folder, onnx), tokens=os.path.join(folder, "tokens.txt"),
-                    data_dir=os.path.join(folder, "espeak-ng-data")),
+                    data_dir=_espeak_data_dir(folder)),
                 num_threads=2))
             _piper = sherpa_onnx.OfflineTts(config)
             _piper_name = name
         return _piper
+
+
+_espeak_paths = {}
+
+
+def _espeak_data_dir(folder):
+    path = os.path.join(folder, "espeak-ng-data")
+    if not sys.platform.startswith("linux") or len(os.fsencode(path)) < 128:
+        return path
+    # eSpeak NG 1.x uses fixed-size path buffers. Keep a private short alias
+    # for the lifetime of the process, including synthesis after initialization.
+    if path not in _espeak_paths:
+        link_dir = tempfile.TemporaryDirectory(prefix="shelter-tts-", dir="/tmp")
+        link = os.path.join(link_dir.name, "espeak-ng-data")
+        os.symlink(path, link, target_is_directory=True)
+        _espeak_paths[path] = (link_dir, link)
+    return _espeak_paths[path][1]
 
 
 def _piper_say(text, name=None):
@@ -257,7 +279,7 @@ def _fallback(text):
             return _silero(text) if name is None else _piper_say(text, name)
         except tasks.Cancelled:
             raise
-        except (FileNotFoundError, ImportError, RuntimeError):
+        except (OSError, ImportError, RuntimeError):
             continue
     raise RuntimeError("Нет установленного голоса. Установите Piper в разделе «Слух и голос».")
 
@@ -270,10 +292,9 @@ def _available_piper():
     root = os.path.join(ROOT_DIR, "models", "piper")
     if not os.path.isdir(root):
         return []
-    return [name for name in sorted(os.listdir(root))
-            if os.path.isfile(os.path.join(root, name, "tokens.txt"))
-            and os.path.isdir(os.path.join(root, name, "espeak-ng-data"))
-            and any(f.endswith(".onnx") for f in os.listdir(os.path.join(root, name)))]
+    from shelter_core.setup_tool import model_complete
+
+    return [name for name in sorted(os.listdir(root)) if model_complete(os.path.join(root, name), "piper")]
 
 
 def _save(path, sample_rate, parts):
@@ -304,10 +325,10 @@ def _wait_for_clone():
     return clone_ready(0.5)
 
 
-def synthesize_chunks(text):
+def synthesize_chunks(text, *, cache=True):
     """Фраза -> порции (частота, int16) с эффектом голоса персонажа («робот»)."""
     effect = make_effect(EFFECT)
-    for rate, chunk in _synthesize_raw(text):
+    for rate, chunk in _synthesize_raw(text, cache=cache):
         yield (rate, effect(rate, chunk)) if effect else (rate, chunk)
 
 
@@ -341,7 +362,7 @@ def make_effect(name):
     return _Robot() if name == "robot" else None
 
 
-def _synthesize_raw(text):
+def _synthesize_raw(text, *, cache=True):
     """Фраза -> порции (частота, int16). Порядок: кэш, клон потоком, silero.
 
     Короткие фразы попадают в кэш: «Да, сэр» второй раз не синтезируется.
@@ -367,7 +388,7 @@ def _synthesize_raw(text):
     # и тогда фраза одного голоса не должна лечь в кэш другого.
     with _voice_lock:
         path, reference, profile = _cache_path(text), dict(CLONE_REF), CACHE_PROFILE
-    if os.path.exists(path):
+    if cache and os.path.exists(path):
         yield wavfile.read(path)
         return
     if ENGINE == "clone" and not reference.get("skip_clone") and (clone_ready() or _wait_for_clone()):
@@ -386,7 +407,7 @@ def _synthesize_raw(text):
                 print(f"[tts] клон оборвался на середине ({error})")
                 return
         else:
-            if (parts and not _is_cancelled() and len(text) <= CACHE_MAX_CHARS and profile == CACHE_PROFILE
+            if (cache and parts and not _is_cancelled() and len(text) <= CACHE_MAX_CHARS and profile == CACHE_PROFILE
                     and clean_take(text, sample_rate, np.concatenate(parts))):
                 _save(path, sample_rate, parts)
             if parts:
@@ -395,7 +416,7 @@ def _synthesize_raw(text):
     audio = _silero(text) if ENGINE == "silero" else _fallback(text)
     # Запасной голос в кэш клона не кладём: иначе он там останется навсегда.
     preferred_ready = ENGINE not in ("piper", "files") or PIPER_VOICE in _available_piper()
-    if ENGINE != "clone" and preferred_ready and len(text) <= CACHE_MAX_CHARS and profile == CACHE_PROFILE:
+    if cache and ENGINE != "clone" and preferred_ready and len(text) <= CACHE_MAX_CHARS and profile == CACHE_PROFILE:
         _save(path, audio[0], [audio[1]])
     yield audio
 
@@ -561,6 +582,8 @@ STOP_LISTENING = threading.Event()
 
 def stop_listening():
     """Disarm the current utterance, including audio already being transcribed."""
+    from shelter_core import telegram_drafts
+    telegram_drafts.stop_voice_review()
     STOP_LISTENING.set()
     ARM.clear()
     RESUME.clear()
@@ -575,19 +598,6 @@ WAKE_READY = threading.Event()
 # сработать как «хватит» или «Джарвис» и перебить его же.
 SAYING = []
 
-# Короткие команды без имени — как «Алиса, …» без «Алиса». Срабатывают, только
-# если это вся фраза целиком и если что-то играет: «пауза» в голосовом чате
-# игры при выключенной музыке ничего не сделает.
-QUICK = {
-    "пауза": "pause", "поставь на паузу": "pause", "стоп": "pause", "хватит": "pause",
-    "продолжи": "play", "продолжай": "play", "играй": "play", "сними с паузы": "play",
-    "дальше": "next", "следующий": "next", "следующий трек": "next", "следующая": "next",
-    "следующая песня": "next", "следующее видео": "next", "переключи": "next",
-    "предыдущий": "previous", "предыдущий трек": "previous", "предыдущая песня": "previous",
-    "назад": "previous", "верни": "previous",
-    "громче": "louder", "погромче": "louder", "сделай громче": "louder",
-    "тише": "quieter", "потише": "quieter", "сделай тише": "quieter",
-}
 # Перебить Джарвиса, пока он говорит: эти слова или его имя.
 STOP_WORDS = ["хватит", "стоп", "замолчи", "достаточно", "отмена"]
 # Не закрывают разговор: «перестань говорить» — тишина, «отмени задачу» — бросить дело.
@@ -980,6 +990,7 @@ def match(text, wake_words, commands):
 def listen(cap, config, events, stop):
     """Поток vosk: распознаёт обращение и передаёт команды в главную очередь."""
     from vosk import KaldiRecognizer, Model, SetLogLevel
+    from shelter_core import bus, telegram_drafts
 
     STOP_LISTENING.clear()
     SetLogLevel(-1)   # vosk иначе сыплет своими LOG-строками при загрузке модели
@@ -992,6 +1003,8 @@ def listen(cap, config, events, stop):
     commands = config.get("commands") or []
     verbose = bool(config.get("verbose"))
     armed_until = 0.0
+    telegram_voice_ticket = None
+    telegram_voice_submitted = False
 
     confirm_cfg = config.get("confirm") or {}
     yes_words = [w.lower() for w in (confirm_cfg.get("accept") or ["да"])]
@@ -1023,19 +1036,16 @@ def listen(cap, config, events, stop):
     # Пока Джарвис говорит, основной распознаватель спит, а микрофон раз в
     # полсекунды переслушивает GigaAM: ищет «хватит», «стоп» или имя. Маленький
     # vosk для этого не годится — эхо ответа из колонок он «слышит» как стоп-слова.
-    quick_on = bool(wake.get("quick", True))
     barge_on = bool(wake.get("barge_in", True)) and giga is not None
 
-    # Слово-обращение: KWS (wake.engine: kws) слушает только имя и быстрые
-    # команды за 2–3 % ядра; vosk включается, лишь когда к Джарвису обратились.
+    # KWS ждёт имя. Vosk включается после обращения или ручного запуска.
     global WAKE_ENGINE
     spotter = None
     if str(wake.get("engine", "vosk")).lower() == "kws":
         from shelter_core import wakeword
         if wakeword.available():
             try:
-                spotter = wakeword.Spotter(words, list(QUICK) if quick_on else (),
-                                           float(wake.get("sensitivity", 0.5)))
+                spotter = wakeword.Spotter(words, sensitivity=float(wake.get("sensitivity", 0.5)))
                 print(f">> WAKE  //  KWS ({spotter.count} вариантов)")
             except Exception as error:
                 print(f">> WAKE  //  KWS недоступен ({error}) — vosk")
@@ -1045,7 +1055,6 @@ def listen(cap, config, events, stop):
     kws_stream = spotter.stream() if spotter else None
     wake_signature = tuple(words)
     kws_woke = False        # имя в этой фразе поймал KWS
-    kws_quick = None        # быстрая команда, услышанная KWS в этой фразе
     vosk_idle = False       # vosk сейчас не кормим — ждём имени
     barge_window = collections.deque(maxlen=6)   # ~1.5 с звука
     barge_buf = np.zeros(0, dtype=np.float32)
@@ -1134,24 +1143,6 @@ def listen(cap, config, events, stop):
     def pcm16(chunk):
         return (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
-    def quick_heard(name, audio):
-        """Быстрая команда без имени, которую услышал KWS: короткая фраза целиком
-        и подтверждение GigaAM — «дальше» посреди разговора не считается."""
-        action = QUICK.get(name.replace("_", " "))
-        if not action or len(audio) > 2.5 * VOSK_SR:
-            return
-        heard_now = asr.transcribe(audio) if giga is not None else name.replace("_", " ")
-        if THINKING.is_set() and not SPEAKING.is_set() and heard_now in STOP_WORDS:
-            events.put(("interrupt", None))
-            return
-        if CONFIRMATIONS.active() or QUICK.get(heard_now) != action:
-            return
-        if owner_check and not speaker.is_owner(audio, config):
-            events.put(("guest_ignored", heard_now))
-            return
-        print(f">> QUICK  //  {heard_now}")
-        events.put(("quick", action))
-
     def armed():
         """Команды без обращения принимаются, только пока открыт интерфейс.
         follow_up > 0 дополнительно ограничивает это время сверху."""
@@ -1191,7 +1182,8 @@ def listen(cap, config, events, stop):
 
     buf = np.zeros(0, dtype=np.float32)
     while not stop.is_set():
-        if STOP_LISTENING.is_set():
+        review_ticket = telegram_drafts.voice_ticket()
+        if STOP_LISTENING.is_set() or review_ticket != telegram_voice_ticket:
             rec.Reset()
             if spotter:
                 spotter.reset(kws_stream)
@@ -1204,14 +1196,22 @@ def listen(cap, config, events, stop):
             barge_window.clear()
             buf = barge_buf = np.zeros(0, dtype=np.float32)
             armed_until = utterance_peak = 0.0
+            last_voice = 0.0
             in_utterance = woke_on_partial = kws_woke = vosk_idle = False
-            kws_quick = None
             barge_tick = 0
             while True:
                 try:
                     cap.vosk_queue.get_nowait()
                 except queue.Empty:
                     break
+            LISTENING.clear()
+            HEARING.clear()
+            telegram_voice_ticket = review_ticket
+            telegram_voice_submitted = False
+            if review_ticket:
+                if SPEAKING.is_set():
+                    stop_speaking()
+                LISTENING.set()
             STOP_LISTENING.clear()
         from shelter_core import personas
         current_words = personas.runtime_call_words(config)
@@ -1223,13 +1223,12 @@ def listen(cap, config, events, stop):
             HEARING.clear()
             buf = np.zeros(0, dtype=np.float32); barge_buf = np.zeros(0, dtype=np.float32)
             in_utterance = woke_on_partial = kws_woke = vosk_idle = False
-            kws_quick = None
             spotter = None
             if str(wake.get("engine", "vosk")).lower() == "kws":
                 try:
                     from shelter_core import wakeword
                     if wakeword.available():
-                        spotter = wakeword.Spotter(words, list(QUICK) if quick_on else (), float(wake.get("sensitivity",.5)))
+                        spotter = wakeword.Spotter(words, sensitivity=float(wake.get("sensitivity", 0.5)))
                 except Exception as error:
                     print(f">> WAKE  //  новое имя: KWS недоступен ({error}) — vosk")
             WAKE_ENGINE = "kws" if spotter else "vosk"
@@ -1266,21 +1265,23 @@ def listen(cap, config, events, stop):
 
         if RESUME.is_set():
             RESUME.clear()
-            if not in_utterance:
-                rec.Reset()               # человек уже говорит — начатую фразу не сбрасывать
-            LISTENING.set()
-            armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
+            if not telegram_voice_ticket:
+                if not in_utterance:
+                    rec.Reset()               # человек уже говорит — начатую фразу не сбрасывать
+                LISTENING.set()
+                armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
 
         if ARM.is_set():
             # Горячая клавиша (push-to-talk) — то же, что сказать «Джарвис».
             ARM.clear()
-            if SPEAKING.is_set():
-                stop_speaking()
-            print(">> HOTKEY  //  AWAITING ORDERS")
-            rec.Reset()
-            LISTENING.set()
-            armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
-            events.put(("wake", "visual"))
+            if not telegram_voice_ticket:
+                if SPEAKING.is_set():
+                    stop_speaking()
+                print(">> HOTKEY  //  AWAITING ORDERS")
+                rec.Reset()
+                LISTENING.set()
+                armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
+                events.put(("wake", "visual"))
 
         try:
             block = cap.vosk_queue.get(timeout=0.2)
@@ -1288,10 +1289,12 @@ def listen(cap, config, events, stop):
             continue
         if STOP_LISTENING.is_set():
             continue
+        if telegram_voice_submitted or telegram_drafts.voice_ticket() != telegram_voice_ticket:
+            continue
         # Пока звучит короткое «Да, сэр», человек уже говорит просьбу: микрофон
         # слушаем как обычно, а имя в его речи не считается перебиванием.
-        if SPEAKING.is_set() and not ACK.is_set():
-            if barge_on:
+        if SPEAKING.is_set() and (telegram_voice_ticket or not ACK.is_set()):
+            if barge_on and not telegram_voice_ticket:
                 barge_buf = np.concatenate((barge_buf, block))
                 if len(barge_buf) >= CHUNK:
                     fresh16 = _resample_for_vosk(barge_buf, cap.sample_rate)
@@ -1365,7 +1368,8 @@ def listen(cap, config, events, stop):
                 # гейт ему отдаёт, и фраза иначе так и не закрылась бы.
                 flush = True
 
-        if spotter is not None and not (LISTENING.is_set() or pending or CONFIRMATIONS.active() or kws_woke):
+        if spotter is not None and not (
+                telegram_voice_ticket or LISTENING.is_set() or pending or CONFIRMATIONS.active() or kws_woke):
             # Ждём имени: звук слушает только KWS, vosk не декодирует.
             if not vosk_idle:
                 vosk_idle = True
@@ -1373,7 +1377,6 @@ def listen(cap, config, events, stop):
                 spotter.reset(kws_stream)
                 utterance.clear()
                 in_utterance = False
-                kws_quick = None
             if flush:
                 fresh = [np.zeros(VOSK_SR // 2, dtype=np.float32)]   # дожать хвост слова
             else:
@@ -1384,7 +1387,6 @@ def listen(cap, config, events, stop):
             hits = []
             for chunk in fresh:
                 hits += spotter.feed(kws_stream, chunk)
-            kws_quick = next((h[2:] for h in hits if h.startswith("q:")), kws_quick)
             if any(h.startswith("w:") for h in hits):
                 print(">> WAKE WORD  //  AWAITING ORDERS")
                 events.put(("wake", "visual"))
@@ -1393,7 +1395,6 @@ def listen(cap, config, events, stop):
                 armed_until = time.monotonic() + follow_up
                 woke_on_partial = kws_woke = True
                 vosk_idle = False
-                kws_quick = None
                 # Имя и команда на одном дыхании: отдать распознаванию фразу с начала.
                 rec.Reset()
                 for chunk in utterance:
@@ -1403,12 +1404,8 @@ def listen(cap, config, events, stop):
                 # Фраза уже кончилась — дальше обычным путём, как у vosk.
             else:
                 if flush:
-                    audio = np.concatenate(utterance) if utterance else np.zeros(0, dtype=np.float32)
                     utterance.clear()
                     spotter.reset(kws_stream)
-                    if kws_quick and quick_on:
-                        quick_heard(kws_quick, audio)
-                    kws_quick = None
                 continue
         vosk_idle = False
 
@@ -1432,7 +1429,7 @@ def listen(cap, config, events, stop):
                 HEARING.set()
             # Финального результата ждать ещё долго: обращение ловим по
             # частичному, иначе окно открывается почти на секунду позже.
-            if not woke_on_partial and not LISTENING.is_set() and not pending:
+            if not (telegram_voice_ticket or woke_on_partial or LISTENING.is_set() or pending):
                 partial = json.loads(rec.PartialResult()).get("partial", "")
                 if partial and match(partial, words, commands)[0]:
                     print(">> WAKE WORD  //  AWAITING ORDERS")
@@ -1452,14 +1449,32 @@ def listen(cap, config, events, stop):
         audio = np.concatenate(utterance) if utterance else np.zeros(0, dtype=np.float32)
         utterance.clear()
         kws_called, kws_woke = kws_woke, False
+        if telegram_voice_ticket:
+            original = text
+            if giga is not None:
+                text = asr.transcribe(audio) or original
+            if STOP_LISTENING.is_set() or telegram_drafts.voice_ticket() != telegram_voice_ticket or not text:
+                continue
+            if owner_check and not speaker.is_owner(audio, config):
+                continue
+            if text.casefold().strip(" .!?,") in STOP_WORDS:
+                telegram_drafts.stop_voice_review(telegram_voice_ticket)
+                bus.publish("telegram_review_changed")
+            elif telegram_drafts.matches_voice(text, original):
+                telegram_voice_submitted = True
+                LISTENING.clear()
+                events.put(("telegram_voice_confirm", telegram_voice_ticket))
+            else:
+                bus.publish("telegram_review_changed", error="Фраза подтверждения не распознана. Повторите её или выключите голосовое подтверждение.")
+            continue
         if not text:
             if kws_called:
                 woke_on_partial = False
                 events.put(("wake", "voice"))      # одно имя, vosk ничего не разобрал
             continue
-        # A partial Vosk wake also establishes a boundary. Its final transcript
-        # may omit the name; that must not authorize earlier speech as a request.
-        text = strip_ack(refine(text, audio, kws_called or woke_on_partial), config)
+        else:
+            # A partial wake is a boundary, even if Vosk omitted the name from the final transcript.
+            text = strip_ack(refine(text, audio, kws_called or woke_on_partial), config)
         if STOP_LISTENING.is_set() or not text:
             continue
         # «Стоп» в разговоре — оборвать всё и закрыться сразу: и когда Джарвис
@@ -1495,8 +1510,7 @@ def listen(cap, config, events, stop):
         # Узнавание хозяина (по желанию): чужой голос — из голосового чата, стрима,
         # YouTube — не командует компьютером. Проверяем только фразы для Джарвиса.
         called_now = match(text, words, commands)[0]
-        if (owner_check and (called_now or armed() or CONFIRMATIONS.active()
-                             or (quick_on and text.strip() in QUICK))
+        if (owner_check and (called_now or armed() or CONFIRMATIONS.active())
                 and not speaker.is_owner(audio, config)):
             woke_on_partial = False
             mode = ((wake.get("owner") or {}).get("mode") or "soft")
@@ -1510,7 +1524,7 @@ def listen(cap, config, events, stop):
             continue
 
         from shelter_core import avatar_motion
-        if avatar_motion.active_stop(text):
+        if (called_now or armed()) and avatar_motion.active_stop(text):
             events.put(("interrupt", None))
             continue
         kind, confirmed = CONFIRMATIONS.resolve(text, config)
@@ -1559,10 +1573,3 @@ def listen(cap, config, events, stop):
                 pending, pending_until = accept(command, text)
             elif len(text) > 2:
                 ask(text.lower())
-        elif quick_on and not pending and text.strip() in QUICK:
-            action = QUICK[text.strip()]
-            # Короткое слово легко услышать в шуме — GigaAM должен подтвердить.
-            if giga is not None and QUICK.get(asr.transcribe(audio)) != action:
-                continue
-            print(f">> QUICK  //  {text}")
-            events.put(("quick", action))

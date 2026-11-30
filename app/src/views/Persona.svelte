@@ -476,12 +476,13 @@
 {/if}
 
 <style>
-  .reactor-portrait { height: 190px; display: grid; place-items: center; border-radius: 14px; margin-bottom: 6px; overflow: hidden; background: radial-gradient(ellipse at 50% 50%, #227a9b38, #091825b3 63%, #08101c); border: 1px solid #8bddf21a; }
+  .reactor-portrait { height: 190px; display: grid; place-items: center; border-radius: 12px; margin-bottom: 6px; overflow: hidden; background: radial-gradient(ellipse at 50% 50%, #227a9b38, #091825b3 63%, #08101c); border: 1px solid #8bddf21a; }
   .add-col { display: flex; flex-direction: column; gap: 8px; }
   .add-col .add { flex: 1; }
   .voice-status { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--warn); margin-top: 6px; }
   .buttons { flex-wrap: wrap; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-bottom: 14px; }
+  .grid > .persona { margin-top: 0; }
   .persona { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
   .persona.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
   .source { align-self: flex-start; }

@@ -39,6 +39,7 @@ export type CoreStatus = {
 };
 
 export type FeedEvent = { kind: string; time: number; text?: string; name?: string; arg?: string; ok?: boolean; label?: string; fast?: boolean; session_id?: string };
+export type AudioDevice = { index: number; name: string; default: boolean; backend?: string };
 
 /** Персонаж: характер, обращение, голос и внешность (personas/<id>/persona.json). */
 export type Persona = {
@@ -143,7 +144,7 @@ export const api = {
   coreStop: () => invoke<CoreState>("core_stop"),
   coreRestart: () => invoke<void>("core_restart"),
   status: () => invoke<CoreStatus>("core_get", { path: "/api/status" }),
-  devices: () => invoke<{ devices: { index: number; name: string; default: boolean }[]; current: number | null }>("core_get", { path: "/api/audio/devices" }),
+  devices: () => invoke<{ devices: AudioDevice[]; current: number | null }>("core_get", { path: "/api/audio/devices" }),
   level: () => invoke<{ rms: number; db: number }>("core_get", { path: "/api/audio/level" }),
   ask: (text: string, session_id?: string) => invoke("core_post", { path: "/api/ask", body: { text, session_id } }),
   assistant: (q = "") => invoke<AssistantSnapshot>("core_get", { path: "/api/assistant?q=" + encodeURIComponent(q) }),
@@ -167,7 +168,11 @@ export const api = {
   saveSettings: (user: Record<string, any>) => invoke<void>("settings_save", { user }),
   hardware: () => invoke<Hardware>("hardware_info"),
   setupCheck: () => invoke<Record<string, any>>("setup_check"),
-  setupInstall: (components: string[]) => invoke<void>("setup_install", { components }),
+  setupInstall: (components: string[], voskArchive?: string) => invoke<void>("setup_install", { components, voskArchive }),
+  telegramAccount: <T = any>(body: Record<string, unknown>) =>
+    invoke<T>("core_post", { path: "/api/telegram/account", body }),
+  discordVoice: <T = any>(body: Record<string, unknown>) =>
+    invoke<T>("core_post", { path: "/api/discord/voice", body }),
   reloadSettings: () => invoke<{ applied: string[] }>("core_post", { path: "/api/settings/reload", body: {} }),
   cancel: () => invoke<{ ok: boolean; stopped: string[] }>("core_post", { path: "/api/cancel", body: {} }),
   media: () => invoke<{ playing: { app: string; source: string; title: string; artist: string; playing: boolean; next_enabled?: boolean; previous_enabled?: boolean } | null }>("core_post", { path: "/api/media", body: {} }),
@@ -175,7 +180,7 @@ export const api = {
   timers: () => invoke<{ items: { id?: string; label: string; due: number; repeat?: string; kind?: string }[] }>("core_get", { path: "/api/avatar/timers" }),
   scenarios: () => invoke<ScenarioSnapshot>("core_get", { path: "/api/scenarios" }),
   scenarioOp: <T = any>(body: Record<string, unknown>) => invoke<T>("core_post", { path: "/api/scenarios", body }),
-  open: (what: "logs" | "folder" | "config") => invoke<void>("open_in_system", { what }),
+  open: (what: "logs" | "folder" | "config" | "downloads") => invoke<void>("open_in_system", { what }),
 };
 
 export function on<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {

@@ -1,9 +1,10 @@
-//! Прозрачный слой всего рабочего стола. Координаты персонажа независимы от окна.
+//! Прозрачный слой с координатами рабочего стола. На Windows системная область
+//! окна ограничена персонажем, подписями и меню.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 const LABEL: &str = "avatar";
@@ -12,6 +13,10 @@ static GEOMETRY: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
 static INTERACTIVE: Mutex<Option<bool>> = Mutex::new(None);
 static MENU_OPEN: Mutex<bool> = Mutex::new(false);
 static RENDER_STATE: Mutex<String> = Mutex::new(String::new());
+#[cfg(windows)]
+static WINDOW_REGION: Mutex<Option<Vec<[i32; 4]>>> = Mutex::new(None);
+#[cfg(windows)]
+static MENU_PREVIOUS_WINDOW: Mutex<Option<usize>> = Mutex::new(None);
 pub fn report(state: String) { *RENDER_STATE.lock().unwrap() = state; }
 pub fn runtime() -> Value { json!({"renderer":RENDER_STATE.lock().unwrap().clone(),"menu":*MENU_OPEN.lock().unwrap()}) }
 
@@ -26,18 +31,142 @@ pub fn handle(app: &AppHandle, event: &Value) {
     let handle = app.clone();
     let _ = handle.run_on_main_thread(move || {
         if event["state"] == "hide" {
-            if let Some(w) = app.get_webview_window(LABEL) {
-                let _ = w.hide();
-            }
+            hide(&app);
         } else if event["state"] != "idle" {
             show(&app, event["model"].as_str().unwrap_or(""));
         }
     });
 }
 
+fn hide(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(LABEL) {
+        menu_state(&w, false);
+        set_visible(&w, false);
+        let _ = ignore_cursor(&w, true);
+        *INTERACTIVE.lock().unwrap() = None;
+    }
+}
+
+pub fn dismiss(app: &AppHandle) {
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        if app.get_webview_window(LABEL).is_none() { return; }
+        hide(&app);
+        let core = app.state::<std::sync::Arc<crate::core::Core>>().inner().clone();
+        std::thread::spawn(move || { let _ = core.post("/api/avatar/dismiss", json!({})); });
+    });
+}
+
+#[cfg(windows)]
+fn set_visible(window: &WebviewWindow, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+    if let Ok(hwnd) = window.hwnd() {
+        // Tao's ShowWindow(SW_SHOW) can activate the window even with WS_EX_NOACTIVATE.
+        unsafe { let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }); }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_visible(window: &WebviewWindow, visible: bool) {
+    let _ = if visible { window.show() } else { window.hide() };
+}
+
+#[cfg(windows)]
+fn extended_style(window: &WebviewWindow, mask: u32, enabled: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE};
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        let current = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if enabled { current | mask } else { current & !mask };
+        if current != next {
+            SetLastError(WIN32_ERROR(0));
+            if SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32) == 0 && GetLastError() != WIN32_ERROR(0) {
+                return Err(windows::core::Error::from_thread().to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ignore_cursor(window: &WebviewWindow, ignore: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    extended_style(window, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0, ignore)
+}
+
+#[cfg(not(windows))]
+fn ignore_cursor(window: &WebviewWindow, ignore: bool) -> Result<(), String> {
+    window.set_ignore_cursor_events(ignore).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn no_backdrop(w: &WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE};
+    if let Ok(hwnd) = w.hwnd() {
+        // This attribute is unavailable on older Windows. The window region still applies there.
+        let style = DWMSBT_NONE.0;
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&style as *const i32).cast(), 4);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn clip(w: &WebviewWindow, rects: &[[f64; 4]]) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_ERROR, RGN_OR};
+    if w.label() != LABEL || rects.len() > 3 {
+        return Err("Недопустимая область окна персонажа.".into());
+    }
+    let scale = w.scale_factor().map_err(|e| e.to_string())?;
+    let size = w.inner_size().map_err(|e| e.to_string())?;
+    let outer = w.outer_position().map_err(|e| e.to_string())?;
+    let inner = w.inner_position().map_err(|e| e.to_string())?;
+    let pixels = |value: f64, max: u32| value.clamp(0., f64::from(max)) as i32;
+    let regions: Vec<_> = rects.iter().filter(|r| r.iter().all(|v| v.is_finite())).filter_map(|r| {
+        let x = inner.x - outer.x;
+        let y = inner.y - outer.y;
+        let left = pixels((r[0] * scale).floor(), size.width);
+        let top = pixels((r[1] * scale).floor(), size.height);
+        let right = pixels((r[2] * scale).ceil(), size.width);
+        let bottom = pixels((r[3] * scale).ceil(), size.height);
+        (left < right && top < bottom).then_some([x + left, y + top, x + right, y + bottom])
+    }).collect();
+    let mut last = WINDOW_REGION.lock().unwrap();
+    if last.as_ref() == Some(&regions) { return Ok(()); }
+    let hwnd = w.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() { return Err("Не удалось создать область окна персонажа.".into()); }
+        for [left, top, right, bottom] in regions.iter().copied() {
+            let shape = CreateRectRgn(left, top, right, bottom);
+            let combined = !shape.is_invalid()
+                && CombineRgn(Some(region), Some(region), Some(shape), RGN_OR) != RGN_ERROR;
+            if !shape.is_invalid() { let _ = DeleteObject(shape.into()); }
+            if !combined {
+                let _ = DeleteObject(region.into());
+                return Err("Не удалось рассчитать область окна персонажа.".into());
+            }
+        }
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+            return Err("Не удалось ограничить область окна персонажа.".into());
+        }
+        // Windows owns region after a successful SetWindowRgn.
+    }
+    *last = Some(regions);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn clip(_w: &WebviewWindow, _rects: &[[f64; 4]]) -> Result<(), String> { Ok(()) }
+
 fn show(app: &AppHandle, model: &str) {
     if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.show();
+        set_visible(&w, true);
+        #[cfg(windows)]
+        no_backdrop(&w);
         return;
     }
     let url = format!("avatar.html?model={}", encode(model));
@@ -50,6 +179,7 @@ fn show(app: &AppHandle, model: &str) {
         .skip_taskbar(true)
         .resizable(false)
         .focused(false)
+        .focusable(!cfg!(windows))
         .visible(false)
         .background_color(tauri::utils::config::Color(0, 0, 0, 0))
         .build()
@@ -69,9 +199,16 @@ fn show(app: &AppHandle, model: &str) {
             let _ = w.set_size(PhysicalSize::new(width, height));
         }
     }
-    let _ = w.set_ignore_cursor_events(true);
+    #[cfg(windows)]
+    { *WINDOW_REGION.lock().unwrap() = None; }
+    if clip(&w, &[]).is_err() || ignore_cursor(&w, true).is_err() {
+        let _ = w.destroy();
+        return;
+    }
     *INTERACTIVE.lock().unwrap() = Some(false);
-    let _ = w.show();
+    set_visible(&w, true);
+    #[cfg(windows)]
+    no_backdrop(&w);
 }
 
 fn union(rects: &[(i32, i32, u32, u32)]) -> Option<(i32, i32, u32, u32)> {
@@ -156,7 +293,7 @@ pub fn layout(app: &AppHandle) -> Result<Value, String> {
             None
         }
     });
-    Ok(json!({"screens":screens,"anchor":anchor}))
+    Ok(json!({"screens":screens,"anchor":anchor,"nativeClip":cfg!(windows)}))
 }
 
 pub fn pointer(app: &AppHandle, interactive: bool) -> Result<Value, String> {
@@ -167,11 +304,10 @@ pub fn pointer(app: &AppHandle, interactive: bool) -> Result<Value, String> {
         .pointer("/options/click_through")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let interactive = *MENU_OPEN.lock().unwrap() || (interactive && !forced);
+    let interactive = w.is_visible().unwrap_or(false) && (*MENU_OPEN.lock().unwrap() || (interactive && !forced));
     let mut previous = INTERACTIVE.lock().unwrap();
     if *previous != Some(interactive) {
-        w.set_ignore_cursor_events(!interactive)
-            .map_err(|e| e.to_string())?;
+        ignore_cursor(&w, !interactive)?;
         *previous = Some(interactive);
     }
     let p = w.cursor_position().map_err(|e| e.to_string())?;
@@ -180,12 +316,54 @@ pub fn pointer(app: &AppHandle, interactive: bool) -> Result<Value, String> {
     Ok(json!({"x":(p.x-o.x as f64)/s,"y":(p.y-o.y as f64)/s}))
 }
 
-pub fn menu_state(active: bool) { *MENU_OPEN.lock().unwrap() = active; }
+pub fn menu_state(window: &WebviewWindow, active: bool) {
+    if window.label() != LABEL || (active && !window.is_visible().unwrap_or(false)) {
+        return;
+    }
+    {
+        let mut open = MENU_OPEN.lock().unwrap();
+        if *open == active { return; }
+        *open = active;
+    }
+    #[cfg(windows)]
+    set_menu_focus(window, active);
+    #[cfg(not(windows))]
+    if active { let _ = window.set_focus(); }
+}
+
+#[cfg(windows)]
+fn set_menu_focus(window: &WebviewWindow, active: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, WS_EX_NOACTIVATE,
+    };
+    let Ok(avatar) = window.hwnd() else { return; };
+    let foreground = unsafe { GetForegroundWindow() };
+    if active {
+        *MENU_PREVIOUS_WINDOW.lock().unwrap() =
+            (foreground != avatar && !foreground.is_invalid()).then_some(foreground.0 as usize);
+        if extended_style(window, WS_EX_NOACTIVATE.0, false).is_ok() {
+            unsafe { let _ = SetForegroundWindow(avatar); }
+        }
+    } else {
+        let previous = MENU_PREVIOUS_WINDOW.lock().unwrap().take();
+        let _ = extended_style(window, WS_EX_NOACTIVATE.0, true);
+        if let Some(previous) = previous.filter(|_| foreground == avatar) {
+            let previous = HWND(previous as *mut _);
+            unsafe {
+                if IsWindow(Some(previous)).as_bool() && IsWindowVisible(previous).as_bool() && !IsIconic(previous).as_bool() {
+                    let _ = SetForegroundWindow(previous);
+                }
+            }
+        }
+    }
+    no_backdrop(window);
+}
 
 pub fn open_menu(app: &AppHandle) {
     if snapshot()["state"] == "hide" { return; }
     if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.set_focus();
+        if !w.is_visible().unwrap_or(false) { return; }
         let _ = w.emit("avatar:menu", json!({}));
     }
 }

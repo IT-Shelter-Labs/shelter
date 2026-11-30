@@ -252,10 +252,15 @@ impl Core {
 
     /// Попросить ядро завершиться самому; через STOP_GRACE — принудительно.
     pub fn stop(&self, after: After) {
+        if after == After::Restart {
+            self.inner.lock().crashes.clear();
+        }
         let running = self.inner.lock().child.is_some();
         if !running {
             if after == After::Restart {
-                let _ = self.start();
+                if let Err(error) = self.start() {
+                    self.inner.lock().last_error = error;
+                }
             }
             return;
         }
@@ -303,7 +308,8 @@ impl Core {
                             restart = true;
                         } else {
                             inner.paused = true;
-                            inner.last_error = "Ядро падает снова и снова — остановлено. Подробности в журнале.".into();
+                            inner.last_error = format!("Ядро остановлено после повторных сбоев (код {}). Подробности в журнале.",
+                                                       status.code().unwrap_or(-1));
                         }
                     }
                 }
@@ -375,6 +381,7 @@ impl Core {
                                         crate::avatar::handle(&app, &event);
                                     }
                                     if kind == "avatar_move" { crate::avatar::move_actor(&app, &event); }
+                                    if kind == "telegram_draft" { crate::show_main(&app); }
                                     if kind != "ping" {
                                         let _ = app.emit("core:event", event);
                                     }

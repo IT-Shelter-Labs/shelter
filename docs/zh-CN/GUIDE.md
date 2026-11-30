@@ -32,6 +32,17 @@ python3 tools/install_linux.py --light-recognition
 3. 在 **Image generation** 中指定连接和模型。服务必须支持 `/images/generations`，并在 `b64_json` 中返回 PNG。图像保存在 `data/generated`。云端使用量按服务商的条款和计费规则计算。
 4. 在 **Connections** 配置手机、智能家居、OBS、Telegram 或 MCP。**Extensions** 支持安装 `.jarvis-plugin.zip`。启用扩展前请检查其所需权限。扩展在独立进程中以当前用户权限运行，请从可信来源安装。扩展可提供操作、语音处理、事件、组件和角色反应。
 
+## 主页、记忆与设置
+
+- **Home** 显示任务、计时器和工作流。先说出当前角色的唤醒词或点击 **Speak**，再说出指令。通过 **Customize** 调整卡片顺序并保存布局。
+- 在 **Memory and projects** 中搜索、编辑、删除或导出已保存的事实。发出请求前可以选择项目并添加项目指令和所需的文本资料。这里也可以查看上次请求使用了哪些模型、历史记录和资料。
+- 在 **Settings → Appearance** 中选择角色窗口的模式和大小。在 Windows 上按 **Ctrl+Alt+Shift+H** 可以隐藏 3D 角色。通过 **System and diagnostics** 修复组件、重启核心或查看日志。
+
+## Discord 与 Telegram
+
+- **Discord。** 输入机器人令牌、服务器 ID 和自己的用户 ID，安装语音组件。先加入语音频道，再点击 **Join my channel**。
+- **Telegram。** 配对机器人后，可以在聊天中使用语音和文字向 Shelter 提问，也可运行工作流。如果要给联系人发消息，请单独连接个人账号，并在发送前确认收件人和内容。[连接与问题排查（英语）](../CHANNELS.md)
+
 ## Android
 
 统一的 Shelter 应用在 Android 8 及以上支持云端和电脑模式。端侧聊天需要兼容的 64 位设备和 Android 12 及以上。首次启动时可选择模式，之后可在设置中切换。旧版 APK 分为 Companion 和 Local。

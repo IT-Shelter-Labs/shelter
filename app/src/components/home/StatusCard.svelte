@@ -13,20 +13,20 @@
   const phase = $derived(
     !app.core?.running ? "offline"
     : !s ? "starting"
-    : micFailed ? "error"
     : s.confirming ? "confirm"
     : s.speaking ? "speaking"
     : s.thinking ? "thinking"
     : s.executing ? "executing"
     : s.recognizing ? "recognizing"
     : s.listening ? "listening"
+    : micFailed ? "error"
     : "idle");
   const address = $derived(s?.persona?.address || "сэр");
   const wake = $derived(cap(s?.wake_word ?? "Джарвис"));
   const labels = $derived<Record<string, [string, string]>>({
     offline: ["Выключен", "Включите Джарвиса, чтобы он слушал"],
     starting: ["Запускаюсь", "Загружаю слух и голос…"],
-    error: ["Не слышу микрофон", "Проверьте микрофон в настройках"],
+    error: ["Голосовой ввод недоступен", "Проверьте микрофон и распознавание в настройках. Можно написать в чат."],
     confirm: ["Жду подтверждения", "Скажите «да» или «нет»"],
     speaking: ["Говорю", "Скажите «стоп», чтобы прервать"],
     thinking: ["Думаю", s?.task ? `«${s.task}»` : "Нейросеть готовит ответ"],
@@ -57,20 +57,21 @@
       {#if !app.core?.running}
         <button class="btn primary lg" onclick={() => api.coreStart().catch(toastError)}><Power size={17} />{uiText(" Включить")}</button>
       {:else}
-        <button class="btn primary lg" disabled={!s} onclick={talk} title={uiText("Как сказать «" + String(wake) + "» (" + String(get('wake.hotkey', 'Ctrl+Alt+J')) + ")")}><Mic size={17} />{uiText(" Говорить")}</button>
+        <button class="btn primary lg" disabled={!s || micFailed} onclick={talk} title={uiText("Как сказать «" + String(wake) + "» (" + String(get('wake.hotkey', 'Ctrl+Alt+J')) + ")")}><Mic size={17} />{uiText(" Говорить")}</button>
         <button class="btn stop lg" disabled={!busy} onclick={stop} title={uiText("Остановить речь, задачу и сценарии")}><Square size={15} />{uiText(" Стоп")}</button>
       {/if}
     </div>
     {#if app.core?.lastError}<div class="notice bad small"><CircleAlert size={14} /> {uiText(app.core.lastError)}</div>{/if}
-    {#if s}
-      <div class="chips">
+    <div class="chips">
+      <button class="chip" onclick={() => navigate("commands", "voice")}><Mic size={12} />{uiText("Голосовые команды")}</button>
+      {#if s}
         <button class="chip {micFailed ? 'bad' : 'ok'}" title={uiText("Микрофон — открыть настройки слуха")} onclick={() => navigate("settings", "voice")}><Mic size={12} /> {uiText(s.mic || "микрофон по умолчанию")}</button>
         <span class="chip {s.asr === 'gigaam' ? 'ok' : 'warn'}" title={uiText("Распознавание речи")}><AudioLines size={12} /> {uiText(s.asr === "gigaam" ? "GigaAM" : "vosk")}</span>
         <span class="chip {s.clone_ready === false || s.voice_status?.reason ? 'warn' : 'ok'}" title={uiText(voiceHint(s.voice_status) || "Голос ответа")}><Cpu size={12} /> {uiText(voiceName(s.voice))}{#if voicePhase(s.voice_status, s.clone_ready)} · {uiText(voicePhase(s.voice_status, s.clone_ready))}{/if}</span>
         <span class="chip {s.llm.enabled ? 'ok' : 'warn'}" title={uiText("Нейросеть")}><BrainCircuit size={12} /> {uiText(s.llm.enabled ? s.llm.model : "без нейросети")}</span>
         {#if s.in_game}<span class="chip warn"><Gamepad2 size={12} />{uiText(" в игре")}</span>{/if}
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 </section>
 

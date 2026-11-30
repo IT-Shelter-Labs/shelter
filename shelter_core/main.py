@@ -32,7 +32,7 @@ from shelter_core import scheduler
 from shelter_core import smarthome
 from shelter_core import tools
 from shelter_core import voice
-from shelter_core.actions import (ActionRunner, close_overlay, configure as configure_actions,
+from shelter_core.actions import (ActionRunner, close_hud, close_overlay, configure as configure_actions,
                      overlay_alive, run_action)
 from shelter_core.audio import LISTENING, THINKING, AudioCapture
 from shelter_core.companion import CompanionServer
@@ -189,11 +189,16 @@ def list_devices():
         print(f"     поддерживает: {', '.join(rates) if rates else '—'}")
 
 
-def open_capture(config):
+def make_capture(config):
     audio_cfg = config.get("audio") or {}
-    cap = AudioCapture(sample_rate=int(audio_cfg.get("sample_rate", 32000)),
-                       device={"name": audio_cfg["device_name"]} if audio_cfg.get("device_name") else audio_cfg.get("device"),
-                       detector_enabled=bool((config.get("detector") or {}).get("enabled", False)))
+    device = audio_cfg.get("device")
+    if audio_cfg.get("device_name"):
+        device = {"name": audio_cfg["device_name"], "index": device}
+    return AudioCapture(sample_rate=int(audio_cfg.get("sample_rate", 32000)), device=device,
+                        detector_enabled=bool((config.get("detector") or {}).get("enabled", False)))
+
+
+def start_capture(cap, config):
     try:
         cap.start()
     except (sd.PortAudioError, ValueError):
@@ -205,8 +210,13 @@ def open_capture(config):
     dev = sd.query_devices(cap.stream.device, "input")
     print(f">> AUDIO LINK  //  [{cap.stream.device}] {dev['name']}  "
           f"{int(cap.stream.samplerate)} Hz")
-    if audio_cfg.get("echo_cancel"):
+    if (config.get("audio") or {}).get("echo_cancel"):
         enable_echo(cap)
+
+
+def open_capture(config):
+    cap = make_capture(config)
+    start_capture(cap, config)
     return cap
 
 
@@ -226,16 +236,20 @@ def enable_echo(cap):
 
 def watch_capture(cap, config, events, stop):
     while not stop.wait(2):
-        if time.monotonic() - cap.last_block < 5:
-            continue
-        WORKERS["microphone"] = {"state": "error", "error": "Микрофон отключён, переподключаю"}
-        bus.publish("error", text="Потерян микрофон. Пробую подключить устройство по умолчанию.")
-        try:
-            cap.stop()
-            cap.device = None
-            cap.start()
+        if cap.stream is not None and time.monotonic() - cap.last_block < 5:
             WORKERS["microphone"] = {"state": "running", "error": ""}
-        except Exception as error:
+            continue
+        try:
+            if cap.stream is not None:
+                voice.stop_listening()
+                bus.publish("error", text="Потерян микрофон. Пробую подключить устройство по умолчанию.")
+                cap.stop()
+                cap.device = None
+            start_capture(cap, config)
+            WORKERS["microphone"] = {"state": "running", "error": ""}
+        except (sd.PortAudioError, ValueError) as error:
+            if WORKERS.get("microphone", {}).get("error") != str(error):
+                bus.publish("error", text=f"Микрофон недоступен: {error}")
             WORKERS["microphone"] = {"state": "error", "error": str(error)}
 
 
@@ -294,28 +308,19 @@ def _wake_label(config):
 RUNNER = None           # исполнитель действий — для статуса «выполняю …» в окне
 _events = None          # очередь главного цикла — туда приходят сработавшие таймеры
 WORKERS = {}
+
+
+def _resume_dialogue():
+    if WORKERS.get("microphone", {}).get("state") in ("error", "failed"):
+        return
+    LISTENING.set()
+    voice.RESUME.set()
 question_now = {"text": ""}   # вопрос, на который сейчас отвечаем (инструментам бывает нужен)
 
 TOOL_LABELS = {"app": "LAUNCHING", "weather": "WEATHER UPLINK", "search": "WEB SEARCH",
                "home": "SMART HOME", "timer": "TIMER SET",
                "remember": "MEMORY UPDATED", "forget": "MEMORY ERASED",
                "nowplaying": "NOW PLAYING", "obs": "OBS LINK"}
-
-
-def handle_quick(action):
-    """Команда без имени: «пауза», «дальше», «громче». Только если что-то играет —
-    иначе это, скорее всего, разговор в голосовом чате, а не просьба к Джарвису."""
-    info = media.now_playing()
-    if action == "play":
-        if info and not info["playing"]:
-            media.control("play")
-        return
-    if not (info and info["playing"]):
-        return
-    if action in ("louder", "quieter"):
-        media.volume(5 if action == "louder" else -5)     # ±10 %
-    else:
-        media.control(action)
 
 
 def _offer(config, arg):
@@ -443,6 +448,11 @@ def _run_tool(config, name, arg, confirmed=False):
         if kind == "mode" and rest in ("auto", "full", "orb", "hidden"):
             display.set_mode(config, rest)
             return "done", ""
+        if kind == "resize":
+            try:
+                return "done", display.resize(config, json.loads(rest))
+            except (ValueError, TypeError) as error:
+                return "fail", str(error)
         if kind == "move":
             monitor, _, position = (p.strip() for p in rest.partition("|"))
             if monitor.isdigit() and position in ("", "center", "left", "right", "top-left", "top-right",
@@ -681,14 +691,48 @@ def guest_config(config):
     return {**config, "llm": llm_cfg, "commands": []}
 
 
+def _telegram_voice_confirm(ticket):
+    from shelter_core import telegram_drafts
+
+    tasks.check()
+    try:
+        telegram_drafts.confirm({}, ticket=ticket)
+    except (ValueError, RuntimeError, OSError) as error:
+        reply = str(error)
+        tasks.fail(reply)
+        bus.publish("telegram_review_changed", error=reply)
+    else:
+        reply = "Сообщение отправлено в Telegram."
+        bus.publish("telegram_review_changed")
+    voice.speak_stream([reply])
+
+
 def _answer(config, question, guest=False):
     """Свободная фраза: модель выбирает команду или инструмент, либо отвечает голосом.
 
     Ответ идёт потоком: первая фраза звучит, пока модель дописывает остальные.
     """
     tasks.check()
-    print(f">> QUERY  //  {question}" + ("  (гость)" if guest else ""))
+    from shelter_core import telegram_drafts
+    telegram_request = telegram_drafts.intent(question)
     token = tasks.current()
+    if telegram_request is not None:
+        if guest or getattr(token, "delivery", None):
+            reply = "Для личных сообщений Telegram откройте Shelter на компьютере."
+        else:
+            try:
+                telegram_drafts.prepare(config, telegram_request)
+            except (ValueError, RuntimeError, OSError) as error:
+                reply = str(error)
+            else:
+                close_hud()
+                bus.publish("telegram_draft")
+                reply = "Черновик готов. Проверьте получателя и текст в окне Shelter."
+        bus.publish("reply", text=reply, fast=True, session_id=token.session_id if token else None)
+        tasks.reply(reply)
+        voice.speak_stream([reply])
+        return []
+    print(f">> QUERY  //  {question}" + ("  (гость)" if guest else ""))
     bus.publish("query", text=question, guest=guest, session_id=token.session_id if token else None)
     question_now["text"] = question
     auto_request = automation_intent.inspect(question)
@@ -713,8 +757,7 @@ def _answer(config, question, guest=False):
         tasks.reply(reply)
         voice.speak_stream([reply])
         tasks.check()
-        LISTENING.set()
-        voice.RESUME.set()
+        _resume_dialogue()
         return []
 
     from shelter_core import live_facts
@@ -979,8 +1022,7 @@ def _answer(config, question, guest=False):
         run_action({"type": "close"} if did and close_after else
                    {"type": "overlay", "seconds": 0, "text": _wake_label(config)})
         if continuing:
-            LISTENING.set()
-            voice.RESUME.set()
+            _resume_dialogue()
         return []
 
     if not (config.get("llm") or {}).get("enabled"):
@@ -1041,8 +1083,7 @@ def _answer(config, question, guest=False):
             tasks.reply(" ".join(spoken))
         if tasks.dialogue_continues():
             run_action({"type": "overlay", "seconds": 0, "text": _wake_label(config)})
-            LISTENING.set()
-            voice.RESUME.set()
+            _resume_dialogue()
         elif acted and (brief or (config.get("wake") or {}).get("close_after_action", False)):
             # Как и у команд: дело сделано — интерфейс уходит.
             run_action({"type": "close"})
@@ -1192,12 +1233,13 @@ def persona_runtime(config):
 
 def switch_persona(config, persona_id):
     """«Стань аниме-тянкой»: характер, голос и окно меняются сразу, без перезапуска."""
-    from shelter_core import personas
+    from shelter_core import discord_voice, personas
     from shelter_core.avatar import AVATAR
     from shelter_core import actions
-    persona = personas.switch(config, persona_id)
-    tasks.continue_dialogue()
-    persona_runtime(config)
+    with discord_voice.BRIDGE.persona_change():
+        persona = personas.switch(config, persona_id)
+        tasks.continue_dialogue()
+        persona_runtime(config)
     actions.close_hud()                       # реактор Джарвиса — не её интерфейс (и наоборот)
     AVATAR.configure(config)
     if AVATAR.builtin:
@@ -1241,8 +1283,7 @@ def interrupt(config, runner, *, dismiss_dialogue=False):
         AVATAR.start()
         avatar_motion.perform(config, "stop")
         if not dismiss_dialogue:
-            LISTENING.set()
-            voice.RESUME.set()
+            _resume_dialogue()
     if dismiss_dialogue:
         close_overlay()
 
@@ -1440,14 +1481,12 @@ def core_status(config, cap):
 def run(config, dry_run):
     global _events, detector
     start_services(config, dry_run)
+    cap = make_capture(config)
     try:
-        cap = open_capture(config)
-    except Exception:
-        voice.stop_speaking()
-        neural.stop()
-        gaming.restore()
-        close_overlay()
-        raise
+        start_capture(cap, config)
+    except (sd.PortAudioError, ValueError) as error:
+        WORKERS["microphone"] = {"state": "error", "error": str(error)}
+        print(f">> AUDIO LINK  //  Микрофон недоступен: {error}")
     events = queue.Queue()
     _events = events
     stop = threading.Event()
@@ -1465,6 +1504,10 @@ def run(config, dry_run):
 
     def listen_repaired(cap, config, events, stop):
         try:
+            while cap.stream is None:
+                WORKERS["vosk"] = {"state": "waiting", "error": ""}
+                if stop.wait(0.25):
+                    return
             if dry_run:
                 voice.listen(cap, config, events, stop)
             else:
@@ -1532,11 +1575,6 @@ def run(config, dry_run):
                     gaming.earcon("wake")
                 threading.Thread(target=gaming.duck, args=(float(wake_cfg.get("duck", 0.3)),),
                                  name="duck", daemon=True).start()
-            if kind == "quick":
-                if not dry_run:
-                    threading.Thread(target=handle_quick, args=(payload,), name="quick",
-                                     daemon=True).start()
-                continue
             if kind == "interrupt":
                 interrupt(config, runner, dismiss_dialogue=payload == "ui")
                 continue
@@ -1577,6 +1615,16 @@ def run(config, dry_run):
                 continue
             if kind == "telegram_stop":
                 runner.cancel_delivery(payload)
+                continue
+            if kind == "telegram_voice_confirm":
+                if not dry_run:
+                    from shelter_core import telegram_drafts
+                    if telegram_drafts.voice_ticket() == payload and not runner.submit_lazy(
+                            lambda ticket=payload: _telegram_voice_confirm(ticket),
+                            key="telegram-voice-confirm", label="Отправка сообщения в Telegram"):
+                        telegram_drafts.stop_voice_review(payload)
+                        bus.publish("telegram_review_changed",
+                                    error="Очередь занята. Дождитесь ответа или остановите текущую задачу.")
                 continue
             if kind in ("ask", "typed", "guest"):
                 if not dry_run:
@@ -1647,6 +1695,8 @@ def run(config, dry_run):
         triggers.stop()
         from shelter_core import telegram_bot
         telegram_bot.stop()
+        from shelter_core import discord_voice
+        discord_voice.stop()
         from shelter_core import avatar_motion
         avatar_motion.BEAT.stop()
         voice.stop_speaking()
@@ -1672,7 +1722,8 @@ def _guard(target, name):
         stop = args[-1]
         for attempt in range(3):
             try:
-                WORKERS[name] = {"state": "running", "error": ""}
+                if name != "microphone" or name not in WORKERS:
+                    WORKERS[name] = {"state": "running", "error": ""}
                 target(*args)
                 return
             except Exception as e:

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,7 +146,10 @@ fn install_python(app: &AppHandle, root: &Path) -> Result<(), String> {
 }
 
 /// Установить список компонентов в фоне; итог — событие {status: "finished"}.
-pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>) -> Result<(), String> {
+pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>, vosk_archive: Option<PathBuf>) -> Result<(), String> {
+    if vosk_archive.is_some() && components.as_slice() != ["vosk"] {
+        return Err("Выберите архив отдельно для Vosk.".into());
+    }
     if INSTALLING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err("Установка уже идёт. Дождитесь её завершения.".into());
     }
@@ -166,7 +169,14 @@ pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>) -> Resu
         }
         if !rest.is_empty() {
             if let Some(python) = core.python() {
-                let child = hide(Command::new(python).arg("setup_tool.py").arg("install").args(&rest))
+                let mut command = Command::new(python);
+                command.arg("setup_tool.py");
+                if let Some(archive) = vosk_archive {
+                    command.arg("import-vosk").arg(archive);
+                } else {
+                    command.arg("install").args(&rest);
+                }
+                let child = hide(&mut command)
                     .current_dir(&core.root)
                     .env("PYTHONIOENCODING", "utf-8")
                     .env("PYTHONUTF8", "1")
@@ -175,6 +185,7 @@ pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>) -> Resu
                     .spawn();
                 match child {
                     Ok(mut child) => {
+                        let failures_before = failed;
                         if let Some(stdout) = child.stdout.take() {
                             for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                                 if let Ok(event) = serde_json::from_str::<Value>(&line) {
@@ -185,7 +196,7 @@ pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>) -> Resu
                                 }
                             }
                         }
-                        if !child.wait().is_ok_and(|status| status.success()) {
+                        if !child.wait().is_ok_and(|status| status.success()) && failed == failures_before {
                             failed += 1;
                             emit(&app, json!({"component": "setup", "status": "error", "message": "Установка завершилась аварийно. Повторите установку."}));
                         }
@@ -199,6 +210,7 @@ pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>) -> Resu
                 failed += 1;
             }
         }
+        drop(_guard);
         emit(&app, json!({"status": "finished", "ok": failed == 0}));
     });
     Ok(())

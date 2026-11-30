@@ -93,6 +93,12 @@ fn avatar_snapshot() -> Value { avatar::snapshot() }
 #[tauri::command]
 fn avatar_layout(app: AppHandle) -> Result<Value,String> { avatar::layout(&app) }
 #[tauri::command]
+fn avatar_clip(window: tauri::WebviewWindow, rects: Vec<[f64; 4]>) -> Result<(), String> {
+    avatar::clip(&window, &rects)
+}
+#[tauri::command]
+fn avatar_dismiss(app: AppHandle) { avatar::dismiss(&app); }
+#[tauri::command]
 fn avatar_pointer(app: AppHandle, interactive: bool) -> Result<Value,String> { avatar::pointer(&app,interactive) }
 #[tauri::command]
 fn avatar_anchor(app: AppHandle, x: f64, y: f64) -> Result<(),String> { avatar::anchor(&app,x,y) }
@@ -100,7 +106,9 @@ fn avatar_anchor(app: AppHandle, x: f64, y: f64) -> Result<(),String> { avatar::
 #[tauri::command]
 fn avatar_surfaces(app: AppHandle) -> Result<Value,String> { avatar::surfaces(&app) }
 #[tauri::command]
-fn avatar_menu_state(active: bool) { avatar::menu_state(active); }
+fn avatar_menu_state(window: tauri::WebviewWindow, active: bool) {
+    avatar::menu_state(&window, active);
+}
 #[tauri::command]
 fn avatar_report(state: String) { avatar::report(state.chars().take(300).collect()); }
 #[tauri::command]
@@ -176,8 +184,8 @@ async fn setup_check(core: CoreRef<'_>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn setup_install(app: AppHandle, core: CoreRef, components: Vec<String>) -> Result<(), String> {
-    setup::install(app, core.inner().clone(), components)
+fn setup_install(app: AppHandle, core: CoreRef, components: Vec<String>, vosk_archive: Option<std::path::PathBuf>) -> Result<(), String> {
+    setup::install(app, core.inner().clone(), components, vosk_archive)
 }
 
 #[tauri::command]
@@ -185,6 +193,11 @@ fn open_in_system(core: CoreRef, what: String) -> Result<(), String> {
     let path = match what.as_str() {
         "logs" => core.root.join("logs").join("jarvis.log"),
         "folder" => core.root.clone(),
+        "downloads" => {
+            let downloads = core.root.join("models").join("_download");
+            std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
+            downloads
+        }
         "config" => core.root.join("config.yaml"),
         _ => return Err("неизвестно, что открыть".into()),
     };
@@ -228,9 +241,10 @@ fn build_tray(app: &tauri::App, core: Arc<Core>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", if en {"Open Shelter"} else {"Открыть Shelter"}, true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", if en {"Pause / Start"} else {"Пауза / Запустить"}, true, None::<&str>)?;
     let restart = MenuItem::with_id(app, "restart", if en {"Restart"} else {"Перезапустить"}, true, None::<&str>)?;
+    let hide_avatar = MenuItem::with_id(app, "hide-avatar", if en {"Hide 3D character"} else {"Скрыть 3D-персонажа"}, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", if en {"Quit"} else {"Выход"}, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &restart, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &hide_avatar, &pause, &restart, &separator, &quit])?;
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("icon"))
         .tooltip("Shelter")
@@ -238,6 +252,7 @@ fn build_tray(app: &tauri::App, core: Arc<Core>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open" => show_main(app),
+            "hide-avatar" => avatar::dismiss(app),
             "pause" => {
                 let state = core.state();
                 if state.running {
@@ -314,7 +329,8 @@ pub fn run() {
             // Крестик прячет окно в трей: ассистент продолжает слушать.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "avatar" { avatar::dismiss(window.app_handle()); }
+                else { let _ = window.hide(); }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -328,6 +344,8 @@ pub fn run() {
             avatar_animation,
             avatar_snapshot,
             avatar_layout,
+            avatar_clip,
+            avatar_dismiss,
             avatar_pointer,
             avatar_anchor,
             avatar_surfaces,

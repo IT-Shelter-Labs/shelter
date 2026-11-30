@@ -18,6 +18,7 @@ import importlib
 import importlib.util
 from contextlib import contextmanager
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -25,7 +26,9 @@ import subprocess
 from shelter_core.process_runtime import service_options
 import sys
 import tarfile
+import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -38,6 +41,9 @@ MODELS = os.path.join(ROOT, "models")
 DOWNLOADS = os.path.join(MODELS, "_download")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SHERPA = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+VOSK_MIRROR = ("https://huggingface.co/rhasspy/vosk-models/resolve/e7ac2109d134b5f2404ba95389b2fb51916d4cab/"
+               "ru/vosk-model-small-ru-0.22.zip")
+VOSK_SHA256 = "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4"
 
 # Модель аниме-персонажа: пример pixiv из three-vrm (лицензия VRM 1.0 — распространение
 # разрешено), закреплена на коммит и проверяется по sha256.
@@ -110,7 +116,7 @@ def ollama_executable():
     if found:
         return found
     path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe")
-    return path if os.path.exists(path) else None
+    return path if os.path.isfile(path) else None
 
 
 def ollama_environment(exe, host="127.0.0.1:11434"):
@@ -118,6 +124,21 @@ def ollama_environment(exe, host="127.0.0.1:11434"):
     if os.name == "nt" and os.path.normcase(exe) == os.path.normcase(OLLAMA_LOCAL):
         env["OLLAMA_MODELS"] = os.path.join(MODELS, "ollama")
     return env
+
+
+def start_ollama(exe, *, host="127.0.0.1:11434", stdout=subprocess.DEVNULL):
+    command = [exe, "serve"]
+    options = {"stdout": stdout, "stderr": stdout, "env": ollama_environment(exe, host)}
+    try:
+        return subprocess.Popen(command, **options, **service_options(breakaway=True))
+    except PermissionError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 5:
+            raise
+        # Some Windows launchers disallow detaching from their job.
+        try:
+            return subprocess.Popen(command, **options, **service_options())
+        except PermissionError as denied:
+            raise RuntimeError("Windows запретила запустить Ollama. Откройте её отдельно и повторите попытку.") from denied
 
 
 def _ollama_alive():
@@ -181,7 +202,9 @@ def model_complete(folder, kind):
         return all(valid(folder / name) for name in
                    ("tokens.txt", "bpe.model", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"))
     if kind == "piper":
-        return valid(folder / "tokens.txt") and any(valid(p) for p in folder.glob("*.onnx")) and (folder / "espeak-ng-data").is_dir()
+        return (valid(folder / "tokens.txt") and any(valid(p) for p in folder.glob("*.onnx"))
+                and all(valid(folder / "espeak-ng-data" / name)
+                        for name in ("phontab", "phonindex", "phondata", "ru_dict")))
     return False
 
 
@@ -192,8 +215,11 @@ def download(component, url, path, attempts=4):
     for attempt in range(1, attempts + 1):
         try:
             return _download_once(component, url, path)
-        except OSError as error:
-            if attempt == attempts:
+        except (OSError, http.client.HTTPException) as error:
+            if isinstance(error, PermissionError):
+                raise RuntimeError("Shelter не может записать файл в папку загрузок. Проверьте доступ к папке компонентов.") from error
+            permanent_http = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403, 404, 410, 451)
+            if attempt == attempts or permanent_http:
                 raise RuntimeError(f"не удалось скачать {url.rsplit('/', 1)[-1]}: {error}") from error
             emit(component=component, stage="retry", text=f"обрыв связи, попытка {attempt + 1} из {attempts}")
             time.sleep(2 * attempt)
@@ -240,13 +266,42 @@ def _safe_extract(archive, target):
         t.extractall(target, members=members)
 
 
-def install_archive(component, url, folder):
+def _valid_vosk_archive(archive):
+    if not os.path.isfile(archive):
+        return False
+    with open(archive, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest() == VOSK_SHA256
+
+
+def _vosk_archive(url, archive):
+    if _valid_vosk_archive(archive):
+        return
+    errors = []
+    for source in (url, VOSK_MIRROR):
+        try:
+            download("vosk", source, archive, attempts=2)
+        except RuntimeError as error:
+            errors.append(str(error))
+            continue
+        if _valid_vosk_archive(archive):
+            return
+        errors.append("Архив не прошёл проверку SHA‑256.")
+    raise RuntimeError("Vosk не удалось получить из двух источников. "
+                       "Проверьте соединение или скачайте архив вручную. " + " ".join(errors))
+
+
+def install_archive(component, url, folder, *, offline_archive=None):
     final = os.path.join(MODELS, folder)
     if model_complete(final, component.split(":")[0]):
         return
     name = url.rsplit("/", 1)[-1]
-    archive = os.path.join(DOWNLOADS, name)
-    if not os.path.exists(archive):
+    archive = offline_archive or os.path.join(DOWNLOADS, name)
+    if offline_archive is not None:
+        if not _valid_vosk_archive(archive):
+            raise RuntimeError("Файл не совпадает с оригинальным архивом Vosk 0.22. Скачайте архив заново.")
+    elif component == "vosk":
+        _vosk_archive(url, archive)
+    elif not os.path.exists(archive):
         download(component, url, archive)
     emit(component=component, stage="extract")
     staging = os.path.join(DOWNLOADS, component.replace(":", "-") + "-unpack")
@@ -265,6 +320,19 @@ def install_archive(component, url, folder):
     shutil.move(source, final)
     shutil.rmtree(staging, ignore_errors=True)
     os.remove(archive)                    # архив больше не нужен
+
+
+def import_vosk(source):
+    with install_lock("vosk"):
+        url, folder = ARCHIVES["vosk"]
+        if model_complete(os.path.join(MODELS, folder), "vosk"):
+            return
+        if not os.path.isfile(source):
+            raise RuntimeError("Выберите скачанный ZIP-архив Vosk.")
+        with tempfile.TemporaryDirectory(prefix="vosk-import-", dir=DOWNLOADS) as staging:
+            archive = os.path.join(staging, "vosk.zip")
+            shutil.copyfile(source, archive)
+            install_archive("vosk", url, folder, offline_archive=archive)
 
 
 def install_avatar():
@@ -337,8 +405,7 @@ def pull_model(name):
         exe = ollama_executable()
         if not exe:
             raise RuntimeError("сначала нужна Ollama")
-        subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         env=ollama_environment(exe), **service_options(breakaway=True))
+        start_ollama(exe)
         for _ in range(30):
             if _ollama_alive():
                 break
@@ -354,6 +421,13 @@ def pull_model(name):
             return
         except (OSError, RuntimeError) as error:
             detail = str(error).lower()
+            if (getattr(error, "code", None) == 412 or "manifest: 412" in detail
+                    or "requires a newer version of ollama" in detail):
+                raise RuntimeError("Установленная Ollama не поддерживает эту модель. "
+                                   "Обновите Ollama, запустите её снова и нажмите «Повторить».") from error
+            if "access is denied" in detail or "permission denied" in detail or "отказано в доступе" in detail:
+                raise RuntimeError("Ollama не может записать модель. Проверьте свободное место и доступ "
+                                   "к папке моделей Ollama, затем повторите загрузку. " + str(error)) from error
             transient = isinstance(error, TimeoutError) or any(
                 marker in detail for marker in ("timeout", "timed out", "connection reset", "unexpected eof",
                                                 "поток загрузки оборвался", "temporarily unavailable",
@@ -500,7 +574,7 @@ def install_jarvis_voice():
 
 def install(component):
     lock = ("voice-runtime" if component in ("clone", "clone:1.7b", "clone-runtime") else
-            component.replace(":", "-") if component in ARCHIVES or component in ("vad", "jarvis-voice") or
+            component.replace(":", "-") if component in ARCHIVES or component in ("vad", "jarvis-voice", "discord-node") or
             component in {"piper", *("piper:" + name for name in PIPER_VOICES)} else None)
     if lock:
         with install_lock("piper-ruslan" if lock == "piper" else lock):
@@ -526,6 +600,11 @@ def _install(component):
             download("silero", "https://models.silero.ai/models/tts/ru/v5_6_ru.pt", path)
     elif component == "packages":
         install_packages()
+    elif component == "telegram-account":
+        _pip(sys.executable, ["telethon==1.45.0", "websockets==17.0.1", "qrcode==8.2", "pypng==0.20220715.0"], component)
+    elif component == "discord-node":
+        from shelter_core.discord_node import ensure_npm
+        ensure_npm()
     elif component == "avatar":
         install_avatar()
     elif component == "aec":
@@ -558,11 +637,20 @@ def _install(component):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("check", "install"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("check", "install", "import-vosk"):
         print(__doc__)
         return 2
     if sys.argv[1] == "check":
         print(json.dumps(check(), ensure_ascii=False))
+        return 0
+    if sys.argv[1] == "import-vosk":
+        emit(component="vosk", status="start")
+        try:
+            import_vosk(sys.argv[2])
+        except Exception as error:
+            emit(component="vosk", status="error", message=str(error)[:600])
+            return 1
+        emit(component="vosk", status="ok")
         return 0
     failed = 0
     for component in sys.argv[2:]:

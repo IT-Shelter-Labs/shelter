@@ -99,6 +99,7 @@ struct Args {
     speaking: bool,
     root: PathBuf,
     fps: f32,
+    scale: f32,
     /// auto — большое окно, а когда человек занят — компактно; full; orb.
     layout: String,
     /// Что значит «компактно»: orb — кругляш в углу; monitor — большое окно
@@ -121,6 +122,7 @@ fn parse_args() -> Args {
         speaking: false,
         root: std::env::current_dir().unwrap_or_default(),
         fps: 30.0,
+        scale: 1.0,
         layout: "auto".into(),
         busy: "orb".into(),
         corner: "bottom-right".into(),
@@ -136,6 +138,8 @@ fn parse_args() -> Args {
             "--label" => args.label = it.next().unwrap_or_default(),
             "--root" => args.root = it.next().map(PathBuf::from).unwrap_or_default(),
             "--fps" => args.fps = it.next().and_then(|v| v.parse().ok()).unwrap_or(30.0),
+            "--scale" => args.scale = it.next().and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.25, 2.0),
             "--speaking" => args.speaking = true,
             "--layout" => args.layout = it.next().unwrap_or_default().to_lowercase(),
             "--busy" => args.busy = it.next().unwrap_or_default().to_lowercase(),
@@ -506,6 +510,7 @@ struct Hud {
 
 impl Hud {
     fn new(cc: &eframe::CreationContext<'_>, args: Args, plan: Plan) -> Self {
+        cc.egui_ctx.set_zoom_factor(args.scale);
         install_fonts(&cc.egui_ctx);
         // Сглаживание краёв делает видеокарта (MSAA), а не процессор: программное
         // сглаживание удваивало геометрию каждой из тысячи линий сцены.
@@ -1184,7 +1189,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("JARVIS")
-            .with_inner_size(size)
+            .with_inner_size(size * args.scale)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()

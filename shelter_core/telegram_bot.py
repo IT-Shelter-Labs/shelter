@@ -219,7 +219,7 @@ class Bot:
                 from scipy.signal import resample_poly
                 divisor = int(np.gcd(16000, rate))
                 samples = resample_poly(samples, 16000 // divisor, rate // divisor).astype(np.float32)
-            return asr.transcribe(samples)
+            return asr.transcribe_recording(samples, self.config)
         except Exception as error:
             print(f"[telegram] голосовое не распознано: {type(error).__name__}")
             return ""

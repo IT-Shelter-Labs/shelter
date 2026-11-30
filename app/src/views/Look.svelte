@@ -5,7 +5,7 @@
   import Toggle from "../components/Toggle.svelte";
   import Segmented from "../components/Segmented.svelte";
   import Range from "../components/Range.svelte";
-  import { get, set } from "../lib/store.svelte";
+  import { app, get, set } from "../lib/store.svelte";
   import { ACCENTS, THEMES } from "../lib/theme";
   import { Check, Moon, Sun, Sparkles, Monitor } from "@lucide/svelte";
 </script>
@@ -91,6 +91,9 @@
 
 <div class="card" id="screen-window">
   <div class="caps">{uiText("Окно Джарвиса на экране")}</div>
+  {#if app.info?.platform === "windows"}
+    <p class="dim">{uiText("Скрыть 3D-персонажа можно сочетанием Ctrl+Alt+Shift+H или через меню Shelter в трее.")}</p>
+  {/if}
   <Setting title={uiText("Вид")} hint={uiText("Авто — большое окно, а в полноэкранной игре или видео — компактно, без отвлечения")}>
     <Segmented value={get("ui.layout", "auto")} options={[{ value: "auto", label: "Авто" }, { value: "full", label: "Большое окно" }, { value: "orb", label: "Компактный реактор" }, { value: "hidden", label: "Без окна" }]} onchange={(v) => set("ui.layout", v)} />
   </Setting>

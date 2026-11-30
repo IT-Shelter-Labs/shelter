@@ -15,7 +15,7 @@ _lock = threading.Lock()
 
 
 # Частые служебные события (губы персонажа) не копятся в истории для новых окон.
-TRANSIENT = {"mouth", "avatar", "avatar_motion", "avatar_beat", "avatar_move"}
+TRANSIENT = {"mouth", "avatar", "avatar_motion", "avatar_beat", "avatar_move", "telegram_draft"}
 
 
 def publish(kind, **data):

@@ -603,6 +603,7 @@ def _show_overlay(action):
         command = [HUD_EXE, *common, "--root", ROOT, "--fps", str(int(ui.get("fps", 30))),
                    "--monitor", str(int(ui.get("monitor", 0) or 0)),
                    "--layout", str(ui.get("layout", "auto")),
+                   "--scale", str(ui.get("hud_scale", 1)),
                    "--busy", str(ui.get("busy", "orb")),
                    "--corner", str(ui.get("corner", "bottom-right"))]
         if ui.get("busy_apps"):

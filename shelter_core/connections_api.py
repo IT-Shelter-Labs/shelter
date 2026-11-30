@@ -60,7 +60,7 @@ def test(data, config):
             return telegram_bot.check(token)
         if kind == "discord":
             from shelter_core import discord_link
-            return {"ok": True, "text": discord_link.voice_status(data)}
+            return discord_link.check_connection(data)
         return {"ok": False, "text": "Для этого подключения проверки пока нет"}
     except Exception as error:   # сеть, токен, OBS — любая причина возвращается человеку
         return {"ok": False, "text": _reason(error)}

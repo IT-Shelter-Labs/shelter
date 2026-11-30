@@ -3,14 +3,16 @@
 
   import { onMount, onDestroy } from "svelte";
   import { enable as enableAutostart } from "@tauri-apps/plugin-autostart";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import { Check, LoaderCircle, CircleAlert, Cpu, MemoryStick, MonitorCog, HardDrive, Volume2, ArrowLeft, ArrowRight } from "@lucide/svelte";
   import TitleBar from "../components/TitleBar.svelte";
   import Reactor from "../components/Reactor.svelte";
   import MicMeter from "../components/MicMeter.svelte";
   import Toggle from "../components/Toggle.svelte";
   import VoiceClone from "../components/VoiceClone.svelte";
+  import VoskRecovery from "../components/VoskRecovery.svelte";
   import { app, get, set, saveNow, toastError, refreshStatus } from "../lib/store.svelte";
-  import { api, on, type Hardware, type SetupEvent } from "../lib/api";
+  import { api, on, type AudioDevice, type Hardware, type SetupEvent } from "../lib/api";
 
   const steps = ["Знакомство", "Компьютер", "Установка", "Микрофон", "Голос", "О вас", "Готово"];
   let step = $state(0);
@@ -23,19 +25,28 @@
   let plan = $state<{ id: string; title: string; state: "wait" | "run" | "ok" | "error"; note: string }[]>([]);
   let installing = $state(false);
   let installed = $state(false);
-  let devices = $state<{ index: number; name: string; default: boolean }[]>([]);
+  let devices = $state<AudioDevice[]>([]);
   let heardWake = $state(false);
   let micStepStarted = 0;
   const wakeWord = $derived(app.status?.wake_word?.trim());
   const wakePrompt = $derived(wakeWord ? wakeWord[0].toLocaleUpperCase() + wakeWord.slice(1) : "");
   const wakeWorker = $derived(app.status?.workers?.vosk);
+  const micWorker = $derived(app.status?.workers?.microphone);
   let restarting = $state(false);
+  let micError = $state("");
+  let setupError = $state("");
   let autostart = $state(true);
   let preciseRecognition = $state(true);
   let modelMode = $state<"local" | "later">("local");
   let city = $state("");
   let unlisten: (() => void) | undefined;
   const navigationDisabled = $derived(navigating || installing || restarting);
+  const missing = $derived(plan.filter((p) => p.state !== "ok"));
+  const canContinue = $derived(!installing && (missing.some((p) => p.state === "error") || !!setupError)
+    && !missing.some((p) => p.id === "python" || p.id === "packages"));
+  const canDeferModel = $derived(canContinue && missing.every((p) => p.id === "ollama" || p.id.startsWith("model:")));
+  const piperVoices = $derived([...new Set<string>([...(check.piper?.voices ?? []), ...plan
+    .filter((p) => p.state === "ok" && p.id.startsWith("piper:")).map((p) => p.id.slice(6))])]);
 
   const titles: Record<string, string> = {
     python: "Среда Python",
@@ -61,12 +72,13 @@
   });
 
   async function buildPlan() {
+    setupError = "";
     check = await api.setupCheck().catch(() => ({}));
     const need: string[] = [];
     if (!check.python?.ok) need.push("python");
     if (!check.packages?.ok) need.push("packages");
     for (const id of ["vosk", "kws", "vad", ...(preciseRecognition ? ["gigaam"] : [])]) if (!check[id]?.ok) need.push(id);
-    if (!check.piper?.ok) need.push("piper:ruslan");
+    if (!(check.piper?.voices ?? []).includes("ruslan")) need.push("piper:ruslan");
     if (!(check.piper?.voices ?? []).includes("irina")) need.push("piper:irina");
     const model = modelMode === "local" ? hw?.recommendation.model : null;
     if (model) {
@@ -81,11 +93,14 @@
     if (!installing) return;
     if (e.status === "finished") {
       installing = false;
-      installed = !!e.ok && plan.every((p) => p.state === "ok");
+      installed = plan.every((p) => p.state === "ok");
       return;
     }
     const item = plan.find((p) => p.id === e.component);
-    if (!item) return;
+    if (!item) {
+      if (e.status === "error") setupError = e.message ?? "";
+      return;
+    }
     if (e.status === "start") item.state = "run";
     else if (e.status === "ok") (item.state = "ok"), (item.note = "");
     else if (e.status === "error") (item.state = "error"), (item.note = e.message ?? "ошибка");
@@ -96,13 +111,16 @@
     else if (e.stage === "retry") item.note = e.text ?? "повтор";
   }
 
-  function install() {
+  async function install(archive?: string) {
     if (navigationDisabled) return;
+    setupError = "";
     installing = true;
-    api.setupInstall(plan.filter((p) => p.state !== "ok").map((p) => p.id)).catch((e) => {
+    try {
+      await api.setupInstall(archive ? ["vosk"] : missing.map((p) => p.id), archive);
+    } catch (e) {
       installing = false;
-      toastError(e);
-    });
+      setupError = String(e);
+    }
   }
 
   async function waitConnected(timeout = 60000) {
@@ -110,6 +128,7 @@
     while (Date.now() < end) {
       await refreshStatus();
       if (app.status) return true;
+      if (!app.core?.running && app.core?.lastError) return false;
       await new Promise((r) => setTimeout(r, 700));
     }
     return false;
@@ -119,14 +138,20 @@
     micStepStarted = Date.now() / 1000;
     heardWake = false;
     restarting = true;
+    micError = "";
+    devices = [];
     try {
       if (!app.core?.running) await api.coreStart();
-      await waitConnected();
+      if (!(await waitConnected())) {
+        micError = app.core?.lastError || "Ядро не ответило. Проверьте журнал запуска.";
+        return;
+      }
       devices = (await api.devices()).devices;
     } catch (e) {
-      toastError(e);
+      micError = String(e);
+    } finally {
+      restarting = false;
     }
-    restarting = false;
   }
 
   async function restartCore(resetWake = false) {
@@ -139,7 +164,11 @@
       await saveNow();
       await api.coreRestart();
       await new Promise((r) => setTimeout(r, 1500));
-      await waitConnected();
+      if (step === 3) {
+        await startMicStep();
+      } else if (!(await waitConnected())) {
+        toastError(uiText(app.core?.lastError || "Ядро не ответило. Проверьте журнал запуска."));
+      }
     } catch (e) {
       toastError(e);
     } finally {
@@ -174,7 +203,8 @@
     try {
       if (step === 1) await buildPlan();
       if (step === 2) {
-        const model = modelMode === "local" ? hw?.recommendation.model : null;
+        const model = modelMode === "local" && !missing.some((p) => p.id === "ollama" || p.id.startsWith("model:"))
+          ? hw?.recommendation.model : null;
         if (model) {
           set("llm.provider", "ollama", false);
           set("llm.model", model, false);
@@ -182,11 +212,11 @@
         } else if (!Object.keys(get("llm.connections", {}) ?? {}).length && get("llm.provider", "ollama") === "ollama") {
           set("llm.enabled", false, false);
         }
-        set("asr.engine", preciseRecognition ? "gigaam" : "vosk", false);
+        set("asr.engine", preciseRecognition && !missing.some((p) => p.id === "gigaam") ? "gigaam" : "vosk", false);
         await saveNow();
-        await startMicStep();
       }
       showStep(step + 1);
+      if (step === 3) void startMicStep();
     } catch (e) {
       navigating = false;
       toastError(e);
@@ -269,27 +299,38 @@
           <div class="nav">{@render backButton()}<button class="btn primary lg" disabled={!hw || navigationDisabled} onclick={next}>{uiText("Дальше ")}<ArrowRight size={16} /></button></div>
         {:else if step === 2}
           <h2>{uiText("Установка")}</h2>
-          <p class="muted">{uiText("Выбранные компоненты скачиваются с официальных сайтов. Если Ollama уже установлена, используется существующая копия.")}</p>
+          <p class="muted">{uiText("Shelter скачает выбранные компоненты. Если Ollama уже установлена, мастер использует её.")}</p>
           {#if app.info?.root}
             <div class="card folder"><b>{uiText("Папка компонентов и данных")}</b><div class="mono dim">{app.info.root}</div></div>
           {/if}
           {#if plan.length}
             <div class="card plan">
-              {#each plan as p}
+              {#each plan as p (p.id)}
                 <div class="item {p.state}">
                   <span class="ic">{#if p.state === "ok"}<Check size={16} />{:else if p.state === "run"}<LoaderCircle class="spin" size={16} />{:else if p.state === "error"}<CircleAlert size={16} />{:else}·{/if}</span>
                   <span class="name">{uiText(p.title)}</span>
                   <span class="note mono">{uiText(p.note)}</span>
+                  {#if p.state === "error" && p.id === "vosk"}
+                    <div class="item-help">
+                      <VoskRecovery disabled={navigationDisabled} onArchive={install} />
+                    </div>
+                  {:else if p.state === "error" && (p.id.startsWith("model:") || p.id === "ollama")}
+                    <div class="item-help"><button class="btn sm" onclick={() => openUrl("https://ollama.com/download").catch(toastError)}>{uiText("Скачать обновление Ollama")}</button></div>
+                  {/if}
                 </div>
               {/each}
             </div>
           {:else}
             <div class="card ok-all"><Check size={18} />{uiText(" Всё уже установлено.")}</div>
           {/if}
+          {#if setupError}<p class="notice bad" role="alert">{uiText(setupError)}</p>{/if}
           <div class="nav">
             {@render backButton()}
             {#if !installed}
-              <button class="btn primary lg" disabled={navigationDisabled} onclick={install}>{uiText(installing ? "Устанавливаю…" : plan.some((p) => p.state === "error") ? "Повторить" : "Установить")}</button>
+              {#if canContinue}
+                <button class="btn" disabled={navigationDisabled} onclick={next}>{uiText(canDeferModel ? "Продолжить без локальной модели" : "Продолжить с доступными компонентами")}</button>
+              {/if}
+              <button class="btn primary lg" disabled={navigationDisabled} onclick={() => install()}>{uiText(installing ? "Устанавливаю…" : plan.some((p) => p.state === "error") ? "Повторить" : "Установить")}</button>
             {:else}
               <button class="btn primary lg" disabled={navigationDisabled} onclick={next}>{uiText("Дальше ")}<ArrowRight size={16} /></button>
             {/if}
@@ -304,17 +345,21 @@
             {/if}
           </p>
           <div class="card">
-            <select style="width:100%" disabled={restarting} value={String(get("audio.device") ?? "")} onchange={async (e) => { const v = (e.target as HTMLSelectElement).value; set("audio.device", v === "" ? null : Number(v), false); set("audio.device_name", devices.find(d => String(d.index) === v)?.name ?? null, false); await restartCore(true); }}>
-              <option value="">{uiText("По умолчанию Windows")}</option>
-              {#each devices as d}<option value={String(d.index)}>{d.name}</option>{/each}
+            <select style="width:100%" disabled={restarting || !!micError} value={String(get("audio.device") ?? "")} onchange={async (e) => { const v = (e.target as HTMLSelectElement).value; set("audio.device", v === "" ? null : Number(v), false); set("audio.device_name", devices.find(d => String(d.index) === v)?.name ?? null, false); await restartCore(true); }}>
+              <option value="">{uiText("Системный микрофон")}</option>
+              {#each devices as d}<option value={String(d.index)}>{d.name}{d.backend ? ` · ${d.backend}` : ""}</option>{/each}
               {#if get("audio.device") != null && !devices.some((d) => d.index === get("audio.device"))}<option value={String(get("audio.device"))}>{uiText("Текущий микрофон (№")}{uiText(get("audio.device"))})</option>{/if}
             </select>
             <div class="meter"><MicMeter /></div>
             <div class="wake {heardWake ? 'heard' : ''}" role="status">
-              {#if restarting || !wakePrompt}
+              {#if micError}
+                <CircleAlert size={18} />{uiText(micError)}
+              {:else if restarting || !wakePrompt}
                 <LoaderCircle class="spin" size={18} />{uiText("Подключаю микрофон…")}
               {:else if heardWake}
                 <Check size={18} />{uiText("Фраза вызова распознана")}
+              {:else if micWorker?.state === "error" || micWorker?.state === "failed"}
+                <CircleAlert size={18} />{uiText("Микрофон недоступен. Подключите его или выберите другой вход.")}
               {:else if wakeWorker?.state === "error" || wakeWorker?.state === "failed"}
                 <CircleAlert size={18} />{uiText("Распознавание не запустилось.")} {wakeWorker.error}
               {:else if !(app.status?.wake_ready ?? wakeWorker?.state === "running")}
@@ -323,6 +368,12 @@
                 <span class="pulse"></span>{uiText("Жду фразу вызова")} <span data-i18n="off">«{wakePrompt}»</span>
               {/if}
             </div>
+            {#if micError || (!restarting && (micWorker?.state === "error" || !devices.length))}
+              <div class="mic-actions">
+                <button class="btn sm" disabled={navigationDisabled} onclick={startMicStep}>{uiText("Повторить проверку микрофона")}</button>
+                {#if micError}<button class="btn sm" onclick={() => api.open("logs").catch(toastError)}>{uiText("Открыть журнал ядра")}</button>{/if}
+              </div>
+            {/if}
           </div>
           <p class="dim hint">{uiText("Не срабатывает? Говорите ближе к микрофону, проверьте, что полоска прыгает, когда вы говорите, или выберите другой микрофон.")}</p>
           <div class="nav">
@@ -361,15 +412,24 @@
             <div class="caps">{uiText("Фирменный голос — ваша видеокарта его потянет")}</div>
             <VoiceClone />
           </div>
-          <div class="caps">{uiText("Или лёгкий голос")}</div>
         {/if}
+        <div class="caps">{uiText("Лёгкие голоса Piper")}</div>
         <div class="voices">
           {#each [["ruslan", "Руслан"], ["irina", "Ирина"], ["dmitri", "Дмитрий"], ["denis", "Денис"]] as [id, name]}
-            {#if (check.piper?.voices ?? ["ruslan"]).includes(id)}
+            {#if piperVoices.includes(id)}
               <button class="card voice" class:sel={get("tts.engine") !== "clone" && get("tts.piper.voice", "ruslan") === id} disabled={navigationDisabled} onclick={() => chooseVoice("piper", id)}><b>{uiText(name)}</b><span class="dim">{uiText("лёгкий голос, процессор")}</span></button>
             {/if}
           {/each}
         </div>
+        {#if !piperVoices.length}<p class="dim">{uiText("Лёгкие голоса пока не установлены. Их можно добавить позже в разделе «Компоненты».")}</p>{/if}
+        {#if !app.status && !restarting}
+          <div class="notice bad">
+            <CircleAlert size={16} />
+            <span>{uiText("Для прослушивания голоса запустите ядро.")}</span>
+            <button class="btn sm" onclick={() => restartCore()}>{uiText("Перезапустить ядро")}</button>
+            {#if app.core?.lastError}<button class="btn sm" onclick={() => api.open("logs").catch(toastError)}>{uiText("Открыть журнал ядра")}</button>{/if}
+          </div>
+        {/if}
         <div class="nav">
           {@render backButton()}
           <button class="btn" disabled={navigationDisabled || !app.status} onclick={() => api.say("Добрый день, сэр. Все системы в норме. Чем могу помочь?").catch(toastError)}>
@@ -495,7 +555,7 @@
   }
   .plan .item {
     display: grid;
-    grid-template-columns: 24px 1fr auto;
+    grid-template-columns: 24px minmax(0, 1fr) minmax(0, auto);
     align-items: center;
     gap: 10px;
     padding: 9px 0;
@@ -523,9 +583,18 @@
     font-size: 11.5px;
     color: var(--text-2);
     max-width: 360px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+  }
+  .item-help {
+    grid-column: 2 / -1;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .mic-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
   }
   .ok-all {
     display: flex;

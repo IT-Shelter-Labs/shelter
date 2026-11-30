@@ -10,6 +10,7 @@
   import Packs from "../components/commands/Packs.svelte";
   import PhraseTester from "../components/commands/PhraseTester.svelte";
   import RunPanel from "../components/commands/RunPanel.svelte";
+  import VoiceGuide from "../components/commands/VoiceGuide.svelte";
   import { app, nav, navigate, toast, toastError } from "../lib/store.svelte";
   import { api, type Scenario } from "../lib/api";
   import { drafts, restore, forget, remember } from "../lib/drafts.svelte";
@@ -123,7 +124,7 @@
   <header class="head">
     <div>
       <h1>{uiText("Команды")}</h1>
-      <p class="lead">{uiText("Свои фразы и цепочки действий. Один сценарий работает голосом, кнопкой, по расписанию, по событию и с телефона.")}</p>
+      {#if nav.sub !== "voice"}<p class="lead">{uiText("Свои фразы и цепочки действий. Один сценарий работает голосом, кнопкой, по расписанию, по событию и с телефона.")}</p>{/if}
     </div>
     <div class="head-actions">
       <button class="btn" disabled={!app.status} title={uiText("Записать, какие программы вы открываете и куда ставите окна — и сделать из этого сценарий")}
@@ -142,12 +143,15 @@
   {/if}
 
   <div class="tabs" role="tablist">
+    <button role="tab" aria-selected={nav.sub === "voice"} class:active={nav.sub === "voice"} onclick={() => navigate("commands", "voice")}><Mic size={14} />{uiText("Голосовые команды")}</button>
     <button role="tab" aria-selected={nav.sub === ""} class:active={nav.sub === ""} onclick={() => navigate("commands", "")}>{uiText("Мои сценарии")}</button>
     <button role="tab" aria-selected={nav.sub === "packs"} class:active={nav.sub === "packs"} onclick={() => navigate("commands", "packs")}><Package size={14} />{uiText(" Наборы")}</button>
     <button role="tab" aria-selected={nav.sub === "backups"} class:active={nav.sub === "backups"} onclick={() => navigate("commands", "backups")}><History size={14} />{uiText(" Резервные копии")}</button>
   </div>
 
-  {#if !app.status}
+  {#if nav.sub === "voice"}
+    <VoiceGuide />
+  {:else if !app.status}
     <div class="card empty"><b>{uiText("Джарвис выключен")}</b><span>{uiText("Сценарии хранятся в ядре — включите его кнопкой питания вверху справа.")}</span></div>
   {:else if nav.sub === "packs"}
     <Packs />

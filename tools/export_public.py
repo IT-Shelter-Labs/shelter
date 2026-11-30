@@ -10,7 +10,8 @@ SKIP = {
     "node_modules", "target", "dist", "build", ".gradle", ".kotlin", ".cxx", "__pycache__", "gen", ".git", ".idea",
     "data", "secrets", "models", "logs", "run", "release", "reports", "datasets", "runtime",
 }
-DOCS = {"README.md","GUIDE.md","DEVELOPMENT.md","DESKTOP_INPUT.md","PLATFORMS.md","LINUX.md","ANDROID_CLIENT.md","AVATARS.md","COMPANION.md","CLOUD_MODELS.md","GAMES.md","MINECRAFT.md","SCENARIOS.md","PLUGINS.md","PUBLIC_RELEASE.md","RUNTIME.md"}
+DOCS = {"README.md","GUIDE.md","DEVELOPMENT.md","DESKTOP_INPUT.md","PLATFORMS.md","LINUX.md","ANDROID_CLIENT.md","AVATARS.md","COMPANION.md","CHANNELS.md","CLOUD_MODELS.md","GAMES.md","MINECRAFT.md","SCENARIOS.md","PLUGINS.md","PUBLIC_RELEASE.md","RUNTIME.md"}
+USAGE_DOCS = ("connections.md", "desktop.md", "games.md", "memory.md", "settings.md")
 DOC_LOCALES = ("ru", "ja", "zh-CN")
 TRANSLATED_DOCS = ("README.md", "GUIDE.md", "CONTRIBUTING.md", "SECURITY.md", "THIRD_PARTY.md")
 ROOT_FILES = {"README.md","LICENSE","SECURITY.md","CONTRIBUTING.md","THIRD_PARTY.md",".gitignore","config.public.yaml","requirements.txt","requirements-lock.windows.txt","requirements-optional.txt","requirements-tts.txt","app_version.py","main.py","setup_tool.py"}
@@ -32,7 +33,7 @@ EXT = {".py",".rs",".toml",".lock",".json",".svelte",".ts",".css",".html",".mjs"
 def selected(root=ROOT):
     for path in root.iterdir():
         if path.is_file() and path.name in ROOT_FILES: yield path
-    for folder in ("shelter_core","app","native","hud","android","minecraft","games","tests","tools",".github"):
+    for folder in ("shelter_core","app","native","hud","android","minecraft","discord_voice","games","tests","tools",".github"):
         for path in (root/folder).rglob("*"):
             relative=path.relative_to(root/folder)
             if any(p.lower() in SKIP for p in relative.parts) or path.is_symlink(): continue
@@ -43,6 +44,10 @@ def selected(root=ROOT):
             }: yield path
     for name in DOCS:
         if (root/"docs"/name).is_file(): yield root/"docs"/name
+    for name in USAGE_DOCS:
+        path = root / "docs" / "usage" / name
+        if path.is_file():
+            yield path
     for locale in DOC_LOCALES:
         for name in TRANSLATED_DOCS:
             path = root / "docs" / locale / name

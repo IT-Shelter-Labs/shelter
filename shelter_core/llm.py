@@ -718,20 +718,17 @@ def _ensure_ollama(cfg, wait):
     address = urlparse(url)
     if address.scheme != "http" or address.hostname not in ("127.0.0.1", "localhost", "::1"):
         return False
-    import subprocess
-    from shelter_core.setup_tool import ollama_executable, ollama_environment
+    from shelter_core.setup_tool import ollama_executable, start_ollama
     exe = ollama_executable()
     if not exe:
         return False
     print(">> LLM  //  Ollama не запущена — запускаю")
     global _ollama_process
-    from shelter_core.process_runtime import service_options
     if _ollama_process is None or _ollama_process.poll() is not None:
         folder = os.path.join(ROOT_DIR, "logs")
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "ollama.log"), "a", encoding="utf-8") as log:
-            _ollama_process = subprocess.Popen([exe, "serve"], stdout=log, stderr=log,
-                env=ollama_environment(exe, address.netloc), **service_options(breakaway=True))
+            _ollama_process = start_ollama(exe, stdout=log, host=address.netloc)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         if _ollama_alive(url):
@@ -746,8 +743,8 @@ def warm_up(config):
     if _provider(cfg) is not _stream_ollama:
         return
     started = time.perf_counter()
-    ensure_ollama(cfg)
     try:
+        ensure_ollama(cfg)
         for _ in _stream_ollama([{"role": "user", "content": "ок"}],
                                 {**cfg, "max_tokens": 1}, 120):
             pass

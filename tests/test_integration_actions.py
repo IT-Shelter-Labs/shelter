@@ -73,3 +73,39 @@ class IntegrationActions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "не относится"):
                 discord_link.notify(cfg, "hello")
             request.assert_called_once()
+
+    def test_discord_preflight_checks_identity_server_and_current_channel(self):
+        guild, user, bot, voice = (str(number) * 17 for number in range(1, 5))
+        cfg = {"guild_id": guild, "user_id": user, "bot_token": "fixture"}
+        with patch.object(discord_link, "_request", side_effect=[
+            {"bot": True, "id": bot, "username": "Jarvis"}, {"id": guild, "name": "Shelter"},
+            {"channel_id": voice, "self_mute": False, "self_deaf": False, "mute": False, "deaf": False},
+            {"guild_id": guild, "type": 2, "name": "Voice"},
+        ]) as request:
+            result = discord_link.check_connection(cfg)
+            self.assertEqual([call.args[1] for call in request.call_args_list], [
+                "/users/@me", f"/guilds/{guild}", f"/guilds/{guild}/voice-states/{user}", f"/channels/{voice}",
+            ])
+            self.assertTrue(all(len(call.args) == 2 for call in request.call_args_list))
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["bot"], result["guild"], result["channel"]), ("Jarvis", "Shelter", "Voice"))
+        self.assertIn("микрофон включён", result["audio"])
+
+    def test_discord_preflight_separates_permissions_membership_and_no_voice_channel(self):
+        guild, user, bot = (str(number) * 17 for number in range(1, 4))
+        cfg = {"guild_id": guild, "user_id": user, "bot_token": "fixture"}
+        identity = {"bot": True, "id": bot}
+        server = {"id": guild}
+        for steps, message in (
+            ([discord_link.DiscordResponseError(401, "Discord отклонил токен бота.")], "токен"),
+            ([identity, discord_link.DiscordResponseError(404, "ошибка")], "не видит сервер"),
+            ([identity, server, discord_link.DiscordResponseError(403, "ошибка")], "запретил доступ к голосовому каналу"),
+            ([identity, server, None, discord_link.DiscordResponseError(404, "ошибка")], "не найден на этом сервере"),
+        ):
+            with self.subTest(message=message), patch.object(discord_link, "_request", side_effect=steps):
+                with self.assertRaisesRegex(ValueError, message):
+                    discord_link.check_connection(cfg)
+        with patch.object(discord_link, "_request", side_effect=[identity, server, None, {"user": {"id": user}}]):
+            result = discord_link.check_connection(cfg)
+            self.assertIn("Войдите в голосовой канал", result["text"])
+            self.assertNotIn("channel", result)

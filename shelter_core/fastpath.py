@@ -97,7 +97,7 @@ def handle(question, config, run_tool=None, dry=False):
         address = person.get("address", "сэр")
         if not enabled:
             return f"Сейчас мои действия отключены, {address}. Включите нужные возможности в настройках.", False
-        return f"Я могу {', '.join(enabled[:4])}, {address}. Свои команды и сочетания действий можно добавить в разделе «Команды».", False
+        return f"Я могу {', '.join(enabled[:4])}, {address}. Примеры фраз есть в разделе «Команды», во вкладке «Голосовые команды».", False
     # Жесты и переходы — только у персонажа с 3D-моделью; у Джарвиса фразу разбирает модель.
     has_body = (config.get("ui") or {}).get("mode") == "avatar"
     # Вопрос о помощнике — разговор, а не команда собрать сводку всех систем.
@@ -106,8 +106,9 @@ def handle(question, config, run_tool=None, dry=False):
         ready = "готова" if person.get("gender") == "f" else "готов"
         return f"Всё хорошо, {person.get('address', 'сэр')}. Я здесь и {ready} помочь. А у вас как дела?", False
     size = avatar_motion.resize_command(q)
-    if size is not None and has_body:
-        outcome, reply = run_tool("avatar", json.dumps({"action": "resize", **size}))
+    if size is not None:
+        outcome, reply = (run_tool("avatar", json.dumps({"action": "resize", **size})) if has_body
+                          else run_tool("display", "resize | " + json.dumps(size)))
         return reply, outcome == "done"
     # «Работай без окна», «режим кругляша», «покажи окно» — как показываться.
     from shelter_core import display

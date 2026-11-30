@@ -20,6 +20,7 @@ bin/
 
 app/node_modules/
 minecraft/node_modules/
+discord_voice/node_modules/
 app/dist/
 app/src-tauri/target/
 app/src-tauri/gen/

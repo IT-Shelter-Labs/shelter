@@ -61,6 +61,7 @@ class AvatarController:
                     (self.config.get("persona") or {}).get("model"))
         self.config = {
             "mode": ui.get("mode", "hud"),
+            "hidden": ui.get("layout") == "hidden",
             "vtube": ui.get("vtube_studio") or {},
             "persona": {"id": persona.get("id"), "name": persona.get("name"),
                         "model": (persona.get("avatar") or {}).get("model", ""),
@@ -106,6 +107,8 @@ class AvatarController:
 
     def _publish(self, state):
         from shelter_core import bus
+        if self.config.get("hidden") and state == "show":
+            return
         if state == "hide":
             from shelter_core import plugin_extensions
             plugin_extensions.react("hide")  # invalidate an in-flight reaction
@@ -171,11 +174,14 @@ class AvatarController:
         self._motion_id = ""
         self._dialogue_visible = False
         self._visible = False
+        self._seated = False
+        from shelter_core import bus
+        bus.publish("avatar_motion", animation="stop")
         self._publish("hide")
 
     def start(self, dialogue=True):
         """Запустить VTube Studio, если путь задан и процесса ещё нет."""
-        if not self.enabled:
+        if not self.enabled or self.config.get("hidden"):
             return False
         if self.builtin:
             self._dialogue_visible = self._dialogue_visible or dialogue

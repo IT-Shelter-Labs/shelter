@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.8"
 description = "Shelter desktop application"
 authors = ["IT Shelter"]
 license = "MIT"
@@ -43,6 +43,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_System_JobObjects",

@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -130,7 +131,7 @@ def status():
 
 
 class Cap:          # индикатор уровня микрофона в окне: на стенде — тишина
-    stream = None
+    stream = SimpleNamespace(device=None)
     echo = None
     sample_rate = 16000
     buffer_len = 64000

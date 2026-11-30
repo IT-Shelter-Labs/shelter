@@ -8,6 +8,7 @@
   import Onboarding from "./views/Onboarding.svelte";
   import Shell from "./views/Shell.svelte";
   import Toasts from "./components/Toasts.svelte";
+  import TelegramDraft from "./components/TelegramDraft.svelte";
 
   let ready = $state(false);
 
@@ -31,6 +32,7 @@
 {#if ready}
   {#if app.user.onboarded}
     <Shell />
+    <TelegramDraft />
   {:else}
     <Onboarding />
   {/if}

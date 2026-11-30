@@ -31,7 +31,8 @@ if (PREVIEW) document.body.style.background = "radial-gradient(ellipse at 50% 80
 const canvas = document.getElementById("stage") as HTMLCanvasElement;
 const bubble = document.getElementById("say") as HTMLDivElement;
 const errorBox = document.getElementById("err") as HTMLDivElement;
-const captions = new CaptionLayout(document.getElementById("captions")!);
+const captionBox = document.getElementById("captions")!;
+const captions = new CaptionLayout(captionBox);
 
 const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: "low-power" });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -125,8 +126,34 @@ const controls = new Controls({
   home: () => { stand(); place({position:"home"}); },
   settings: () => { if (TAURI) void invoke("avatar_settings"); },
   menu: active => { if (TAURI) void invoke("avatar_menu_state", {active}); },
+  dismiss: TAURI ? () => { void invoke("avatar_dismiss"); } : undefined,
 });
 if (PREVIEW) controls.badge.hidden = true;
+
+let nativeClip = false;
+let pendingClip = false;
+let lastClip = "";
+function updateClip() {
+  if (!nativeClip || !visible || pendingClip) return;
+  const rects: number[][] = [];
+  if (vrm) {
+    const movingLimbs = mixer !== null || (rig?.gesture && rig.gesture !== "stop");
+    const reach = Math.max(actorWidth * .6, actorHeight * (movingLimbs ? .78 : .36)) + 24;
+    const top = innerHeight - actor.position.y - modelHeight * actor.scale.x;
+    const bottom = cropY > .001 ? travel.point.y : innerHeight - actor.position.y + actorHeight * .2;
+    rects.push([travel.point.x - reach, top - actorHeight * .18 - 16, travel.point.x + reach, bottom + 16]);
+  }
+  for (const box of [captionBox, controls.root]) {
+    const bounds = box.getBoundingClientRect();
+    if (bounds.width && bounds.height) rects.push([bounds.left - 2, bounds.top - 2, bounds.right + 2, bounds.bottom + 2]);
+  }
+  const rounded = rects.map(r => r.map((v, index) => index < 2 ? Math.floor(v) : Math.ceil(v)));
+  const signature = JSON.stringify(rounded);
+  if (signature === lastClip) return;
+  pendingClip = true;
+  void invoke("avatar_clip", { rects: rounded }).then(() => { lastClip = signature; })
+    .catch(() => { lastClip = ""; }).finally(() => { pendingClip = false; });
+}
 
 function stand() {
   if (seating?.seated && TAURI) void invoke('core_post',{path:'/api/avatar/seated',body:{seated:false}}).catch(()=>{});
@@ -437,7 +464,7 @@ function tick(timestamp: number) {
   lastFrame = timestamp;
   const t = timestamp / 1000;
   const now = performance.now() / 1000;
-  if (!vrm) { renderer.render(scene, camera); return; }
+  if (!vrm) { updateClip(); renderer.render(scene, camera); return; }
   const em = vrm.expressionManager;
 
   // Моргание: раз в 2–5 с, 0.15 с.
@@ -515,6 +542,7 @@ function tick(timestamp: number) {
   const margin = cropY > .001 ? 0 : actorHeight * (seating && seating.weight > .01 ? .9 : .25);
   renderer.setScissor(travel.point.x - reach, feet - margin, reach * 2, actorHeight * 2);
   renderer.render(scene, camera);
+  updateClip();
 }
 requestAnimationFrame(tick);
 
@@ -564,10 +592,11 @@ if (TAURI) {
     const settings=await invoke<any>('settings_get').catch(()=>({}));
     saveLanguage(settings.user?.ui?.language ?? settings.defaults?.ui?.language ?? language());
     await listen<string>('ui:language',({payload})=>saveLanguage(payload));
-    const layout = await invoke<{ screens: Rect[]; anchor: Point | null }>("avatar_layout");
+    const layout = await invoke<{ screens: Rect[]; anchor: Point | null; nativeClip?: boolean }>("avatar_layout");
+    nativeClip = !!layout.nativeClip;
     if (layout.screens.length) screens = layout.screens;
     if (layout.anchor) { travel.drag(layout.anchor); placed = true; }
-    await listen("avatar:menu", () => controls.show(travel.point.x,travel.point.y-actorHeight));
+    await listen("avatar:menu", () => { controls.show(travel.point.x,travel.point.y-actorHeight); updateClip(); });
     await listen<any>("core:event", ({ payload }) => onEvent(payload));
     const timers=await invoke<any>("core_get",{path:"/api/avatar/timers"}).catch(()=>({items:[]}));
     controls.event({kind:"timers",items:timers.items});
@@ -576,6 +605,8 @@ if (TAURI) {
     if (!current.model && params.get("model")) void load(params.get("model")!);
     if (current.placement) place(current.placement);
   })().catch(error => { errorBox.textContent = String(error); });
+  // WebView may throttle animation frames while the initial native region is empty.
+  setInterval(updateClip, 250);
   // Отключили монитор или поменяли разрешение — персонаж не остаётся за пределами экрана.
   setInterval(async () => {
     if (!visible || dragging) return;

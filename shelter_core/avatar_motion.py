@@ -38,8 +38,11 @@ def resize_command(text):
     q = re.sub(r"\b(?:крупнее|побольше)\b", "больше", q)
     q = re.sub(r"\b(?:поменьше|мельче)\b", "меньше", q)
     q = re.sub(r"^будь\b", "стань", q)
-    subject = r"(?: (?:себя|модельку|модель|персонажа|размер))?"
-    absolute = re.fullmatch(r"(?:(?:установи|поставь|сделай) )?(?:размер|масштаб)(?: модели| персонажа)?(?: на| в)? (.+?)(?:\s*%| процентов| процента| процент)?", q)
+    if re.fullmatch(r"(?:верни|восстанови|сбрось) (?:обычный |исходный |стандартный )?(?:размер|масштаб)(?: персонажа| реактора)?", q):
+        return {"scale": 1.0}
+    target = r" (?:себя|модельку|модель|персонажа|реактор|размер(?: персонажа| реактора| модели)?)"
+    subject = rf"(?:{target})?"
+    absolute = re.fullmatch(r"(?:(?:установи|поставь|сделай) )?(?:размер|масштаб)(?: модели| персонажа| реактора)?(?: на| в)? (.+?)(?:\s*%| процентов| процента| процент)?", q)
     if not absolute:
         absolute = re.fullmatch(r"(?:увеличь|уменьши|сделай)" + subject + r" до (.+?)(?:\s*%| процентов| процента| процент)?", q)
     if absolute:
@@ -54,9 +57,12 @@ def resize_command(text):
         value = _size_number(multiple[1])
         if value is not None and value > 0:
             return {"factor": 1 / value if "уменьши" in q or "меньше" in q else value}
-    if re.fullmatch(r"(?:увеличь|увеличивай)(?: себя| модель| модельку| персонажа)?|(?:стань|сделай себя) (?:немного |чуть )?больше", q):
+    adjustment = re.fullmatch(rf"(?:стань|сделай{target}) (?:немного |чуть )?(больше|меньше)", q)
+    if adjustment:
+        return {"delta": 0.1 if adjustment[1] == "больше" else -0.1}
+    if re.fullmatch(r"(?:увеличь|увеличивай)" + subject, q):
         return {"delta": 0.1}
-    if re.fullmatch(r"(?:уменьши|уменьшай)(?: себя| модель| модельку| персонажа)?|(?:стань|сделай себя) (?:немного |чуть )?меньше", q):
+    if re.fullmatch(r"(?:уменьши|уменьшай)" + subject, q):
         return {"delta": -0.1}
     return None
 
@@ -88,7 +94,8 @@ def resize(config, delta=None, *, scale=None, factor=None):
     personas.set_size(persona["id"], size)
     persona.setdefault("avatar", {})["scale"] = size
     AVATAR.configure(config)
-    AVATAR.start(dialogue=False)
+    if not AVATAR.config.get("hidden"):
+        AVATAR.start(dialogue=False)
     tasks.continue_dialogue()
     bus.publish("persona", persona=personas.public(personas.get(persona["id"])))
     return f"Размер — {size * 100:g} процентов."

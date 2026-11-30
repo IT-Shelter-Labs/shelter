@@ -76,6 +76,9 @@ pub fn start(app: AppHandle, core: Arc<Core>, combo: String) {
         if RegisterHotKey(None, ID + 1, HOT_KEY_MODIFIERS(0x0003) | MOD_NOREPEAT, b'M' as u32).is_err() {
             let _ = app.emit("hotkey:error", "Ctrl+Alt+M занята: меню персонажа доступно по правому клику.");
         }
+        if RegisterHotKey(None, ID + 3, HOT_KEY_MODIFIERS(0x0007) | MOD_NOREPEAT, b'H' as u32).is_err() {
+            let _ = app.emit("hotkey:error", "Ctrl+Alt+Shift+H занята: персонажа можно скрыть через меню Shelter в трее.");
+        }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if message.message == WM_HOTKEY && message.wParam.0 == (ID + 2) as usize {
@@ -96,6 +99,10 @@ pub fn start(app: AppHandle, core: Arc<Core>, combo: String) {
                 crate::avatar::open_menu(&app);
                 continue;
             }
+            if message.message == WM_HOTKEY && message.wParam.0 == (ID + 3) as usize {
+                crate::avatar::dismiss(&app);
+                continue;
+            }
             if message.message == WM_HOTKEY && message.wParam.0 == ID as usize {
                 let core = core.clone();
                 std::thread::spawn(move || {
@@ -109,6 +116,7 @@ pub fn start(app: AppHandle, core: Arc<Core>, combo: String) {
         let _ = UnregisterHotKey(None, ID);
         let _ = UnregisterHotKey(None, ID + 1);
         let _ = UnregisterHotKey(None, ID + 2);
+        let _ = UnregisterHotKey(None, ID + 3);
     });
 }
 

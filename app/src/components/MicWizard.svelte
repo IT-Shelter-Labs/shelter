@@ -7,14 +7,14 @@
   import { Mic, CircleCheck, CircleAlert, LoaderCircle, RotateCcw, Ear, Workflow } from "@lucide/svelte";
   import MicMeter from "./MicMeter.svelte";
   import { app, get, set, applySettings, toastError } from "../lib/store.svelte";
-  import { api, type Explain } from "../lib/api";
+  import { api, type AudioDevice, type Explain } from "../lib/api";
   import { invoke } from "@tauri-apps/api/core";
 
   type Result = { db: number; speech_db?: number; snr?: number; clipped: number; text: string; engine?: string; matched: { words: number; of: number } | null; advice: string[] };
   const PHRASES = ["Съешь же ещё этих мягких французских булок", "В понедельник в девять утра напомни про встречу", "Включи музыку погромче и открой браузер"];
   let step = $state(0);
   let busy = $state(false);
-  let devices = $state<{ index: number; name: string; default: boolean }[]>([]);
+  let devices = $state<AudioDevice[]>([]);
   let noise = $state<Result | null>(null);
   let speech = $state<Result | null>(null);
   let phrase = $state(PHRASES[0]);
@@ -90,7 +90,7 @@
     <label class="field"><span>{uiText("Микрофон")}</span>
       <select value={String(get("audio.device") ?? "")} onchange={(e) => { const v = e.currentTarget.value; set("audio.device", v === "" ? null : Number(v)); set("audio.device_name", devices.find((d) => String(d.index) === v)?.name ?? null); }}>
         <option value="">{uiText("По умолчанию Windows")}</option>
-        {#each devices as d}<option value={String(d.index)}>{d.name}</option>{/each}
+        {#each devices as d}<option value={String(d.index)}>{d.name}{d.backend ? ` · ${d.backend}` : ""}</option>{/each}
       </select></label>
     <div class="meter"><MicMeter /></div>
     {#if app.dirty}<div class="notice warn">{uiText("Новый микрофон начнёт работать после перезапуска. ")}<button class="btn sm" onclick={() => applySettings().catch(toastError)}>{uiText("Перезапустить")}</button></div>{/if}

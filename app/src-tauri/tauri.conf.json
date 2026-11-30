@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Shelter",
   "mainBinaryName": "Jarvis",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.8",
   "identifier": "app.jarvis.assistant",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -95,6 +95,9 @@
       "../../minecraft/MINEPAL-LICENSE": "core/minecraft/MINEPAL-LICENSE",
       "../../minecraft/package.json": "core/minecraft/package.json",
       "../../minecraft/package-lock.json": "core/minecraft/package-lock.json",
+      "../../discord_voice/bridge.mjs": "core/discord_voice/bridge.mjs",
+      "../../discord_voice/package.json": "core/discord_voice/package.json",
+      "../../discord_voice/package-lock.json": "core/discord_voice/package-lock.json",
       "../../games/minecraft-npc/distribution/shelter-npc-0.2.0.jar": "core/games/minecraft-npc/distribution/shelter-npc-0.2.0.jar",
       "../../games/minecraft-inventory/distribution/shelter-inventory-0.1.0.jar": "core/games/minecraft-inventory/distribution/shelter-inventory-0.1.0.jar",
       "../../games/minecraft-carpet/sheltercompanion.sc": "core/games/minecraft-carpet/sheltercompanion.sc",

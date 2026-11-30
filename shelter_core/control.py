@@ -291,6 +291,32 @@ class ControlServer:
                     from shelter_core import connections_api
                     self._send(200, connections_api.test(data, owner.config))
                     return
+                if self.path == "/api/telegram/account":
+                    from shelter_core import telegram_drafts
+                    try:
+                        op = data.get("op")
+                        if op in ("arm-voice", "disarm-voice"):
+                            if op == "arm-voice" and (owner.cap is None or owner.cap.stream is None):
+                                self._send(503, {"error": "Микрофон недоступен. Подключите его или выберите другой вход."})
+                                return
+                            result = telegram_drafts.voice_review(data)
+                        else:
+                            result = telegram_drafts.api(data)
+                        self._send(200, result)
+                    except (ValueError, RuntimeError) as error:
+                        self._send(400, {"error": str(error)})
+                    except OSError:
+                        self._send(400, {"error": "Не удалось сохранить локальный сеанс Telegram."})
+                    return
+                if self.path == "/api/discord/voice":
+                    from shelter_core import discord_voice
+                    try:
+                        self._send(200, discord_voice.api(data, owner.config))
+                    except (ValueError, RuntimeError) as error:
+                        self._send(400, {"error": str(error)})
+                    except OSError:
+                        self._send(400, {"error": "Не удалось запустить голосовой клиент Discord."})
+                    return
                 if self.path == "/api/minecraft" and owner.minecraft is not None:
                     try:
                         self._send(200, owner.minecraft.api(data, owner.config, owner.events))
@@ -418,6 +444,9 @@ class ControlServer:
                         self._send(400, {"error": str(error)})
                 elif self.path == "/api/listen":
                     from shelter_core import voice
+                    if owner.cap is None or owner.cap.stream is None:
+                        self._send(503, {"error": "Микрофон недоступен. Подключите его или выберите другой вход."})
+                        return
                     voice.ARM.set()                    # горячая клавиша: слушать команду
                     self._send(202, {"ok": True})
                 elif self.path in ("/api/speaker/enroll", "/api/speaker/test", "/api/speaker/forget",
@@ -427,6 +456,10 @@ class ControlServer:
                                                              float(data.get("seconds") or 0)))
                     except Exception as error:
                         self._send(400, {"error": str(error)})
+                elif self.path == "/api/avatar/dismiss":
+                    from shelter_core.avatar import AVATAR
+                    AVATAR.dismiss()
+                    self._send(200, {"ok": True})
                 elif self.path == "/api/avatar/finished":
                     from shelter_core.avatar import AVATAR
                     AVATAR.finish_motion(str(data.get("motion_id") or ""))
@@ -525,23 +558,20 @@ class ControlServer:
             self.server.server_close()
 
     def devices(self):
-        """Микрофоны того же звукового API, через которое их открывает ядро
-        (на Windows — MME: он сам приводит частоту к 32 кГц). Номера совпадают
-        с audio.device, поэтому выбор в приложении сразу работает."""
+        """List the input devices PortAudio can address, including other host APIs."""
         import sounddevice as sd
-        current = (self.config.get("audio") or {}).get("device")
-        if isinstance(current, dict):
-            current = self.cap.stream.device if self.cap and self.cap.stream else None
-        devices = sd.query_devices()
-        if isinstance(current, int) and 0 <= current < len(devices):
-            api = devices[current]["hostapi"]
-        else:
-            api = sd.default.hostapi
-        default = sd.query_hostapis(api)["default_input_device"]
-        result = [{"index": i, "name": d["name"], "default": i == default}
-                  for i, d in enumerate(devices)
-                  if d["max_input_channels"] > 0 and d["hostapi"] == api
-                  and "Переназначение" not in d["name"] and "Sound Mapper" not in d["name"]]
+        stream = self.cap.stream if self.cap else None
+        current = stream.device if stream else None
+        host_apis = sd.query_hostapis()
+        if not host_apis:
+            return {"devices": [], "current": current}
+        default = sd.default.device[0]
+        primary = sd.default.hostapi
+        result = [{"index": i, "name": d["name"], "default": i == default,
+                   "backend": host_apis[d["hostapi"]]["name"] if d["hostapi"] != primary else ""}
+                  for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0
+                  and not any(word in d["name"] for word in ("Переназначение", "Sound Mapper", "Primary Sound Capture Driver"))]
+        result.sort(key=lambda d: (bool(d["backend"]), not d["default"], d["index"]))
         return {"devices": result, "current": current}
 
     # ------------------------------------------------- образец голоса для клона

@@ -14,9 +14,9 @@
   import MicWizard from "../components/MicWizard.svelte";
   import SpeechExtensions from "../components/SpeechExtensions.svelte";
   import { app, get, set, toast, toastError } from "../lib/store.svelte";
-  import { api, on, type SetupEvent } from "../lib/api";
+  import { api, on, type AudioDevice, type SetupEvent } from "../lib/api";
 
-  let devices = $state<{ index: number; name: string; default: boolean }[]>([]);
+  let devices = $state<AudioDevice[]>([]);
   let installed = $state<Record<string, any>>({});
   let installing = $state(false);
   let installingModel = $state(false);
@@ -118,7 +118,7 @@
   <Setting title={uiText("Устройство")} hint={uiText(devices.length ? "Если Джарвис плохо слышит — выберите микрофон, в который вы говорите" : "Включите Джарвиса, чтобы увидеть список")}>
     <select style="width:300px" value={String(get("audio.device") ?? "")} onchange={(e) => { const v = (e.target as HTMLSelectElement).value; set("audio.device", v === "" ? null : Number(v)); set("audio.device_name", devices.find(d => String(d.index) === v)?.name ?? null); }}>
       <option value="">{uiText("По умолчанию Windows")}</option>
-      {#each devices as d}<option value={String(d.index)}>{d.name}</option>{/each}
+      {#each devices as d}<option value={String(d.index)}>{d.name}{d.backend ? ` · ${d.backend}` : ""}</option>{/each}
       {#if get("audio.device") != null && !devices.some((d) => d.index === get("audio.device"))}<option value={String(get("audio.device"))}>{uiText("Текущий микрофон (№")}{uiText(get("audio.device"))})</option>{/if}
     </select>
   </Setting>
@@ -174,14 +174,11 @@
   <Setting title={uiText("Перебивать ответ")} hint={uiText("«Хватит», «стоп» или «Джарвис» прямо во время его речи")}>
     <Toggle checked={get("wake.barge_in", true)} onchange={(v) => set("wake.barge_in", v)} />
   </Setting>
-  <Setting title={uiText("Команды без имени")} hint={uiText("Если что-то играет: «пауза», «дальше», «громче», «тише»")}>
-    <Toggle checked={get("wake.quick", true)} onchange={(v) => set("wake.quick", v)} />
-  </Setting>
 </div>
 
 <div class="card">
-  <div class="caps">{uiText("Голос Джарвиса")}</div>
-  <Setting title={uiText("Фирменный голос")} hint={uiText("Клонированный голос по вашему образцу — видеокарта NVIDIA")} wide>
+  <div class="caps">{uiText("Озвучка ответов")}</div>
+  <Setting title={uiText("Фирменный голос")} hint={uiText("Озвучка голосом выбранного персонажа или по вашему образцу. Требуется видеокарта NVIDIA.")} wide>
     <VoiceClone compact />
   </Setting>
   <Setting title={uiText("Движок озвучки")} hint={uiText("Piper — минимум нагрузки. Silero V5 — русский голос на процессоре. Qwen — голос по образцу, требующий больше ресурсов.")}>
@@ -206,7 +203,7 @@
       <Setting title={uiText("Имя обученного диктора")} hint={uiText("speaker_name из обучения. Пусто — обычное клонирование Base по образцу. Для CustomVoice нужен корректный checkpoint.")}><input value={get("tts.clone.speaker","")} onchange={e=>set("tts.clone.speaker",e.currentTarget.value.trim())}/></Setting>
     </details>
   {/if}
-  <Setting title={uiText("Лёгкий голос")} hint={uiText("Используется без видеокарты и как запасной")}>
+  <Setting title={uiText("Голос Piper")} hint={uiText("Работает на процессоре и может использоваться как запасной голос.")}>
     <select value={get("tts.piper.voice", "ruslan")} onchange={(e) => set("tts.piper.voice", (e.target as HTMLSelectElement).value)}>
       {#each piperVoices as v}<option value={v.value} disabled={installed.piper?.voices && !installed.piper.voices.includes(v.value)}>{uiText(v.label)}{uiText(installed.piper?.voices && !installed.piper.voices.includes(v.value) ? " (не скачан)" : "")}</option>{/each}
     </select>

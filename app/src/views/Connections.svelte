@@ -1,19 +1,36 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { t as uiText } from "../lib/i18n.svelte";
+  import TelegramAccount from "../components/TelegramAccount.svelte";
+  import DiscordVoice from "../components/DiscordVoice.svelte";
 
   // Подключения: что поддерживается, что нужно, проверка отдельно от сохранения.
-  import { Lightbulb, Clapperboard, Headphones, Gamepad2, Smartphone, Puzzle, Send, CircleCheck, CircleAlert, LoaderCircle, Eye, EyeOff } from "@lucide/svelte";
+  import { ArrowUp, Lightbulb, Clapperboard, Headphones, Gamepad2, Smartphone, Puzzle, Send, CircleCheck, CircleAlert, LoaderCircle, Eye, EyeOff } from "@lucide/svelte";
   import Integrations from "../components/Integrations.svelte";
   import PairedDevices from "../components/PairedDevices.svelte";
   import Plugins from "../components/Plugins.svelte";
   import Toggle from "../components/Toggle.svelte";
-  import { app, get, set, toast, nav } from "../lib/store.svelte";
+  import { app, get, set, toast, toastError, saveNow, nav } from "../lib/store.svelte";
+  import { api } from "../lib/api";
   import { invoke } from "@tauri-apps/api/core";
 
   let open = $state<string>("");
+  let panel = $state<HTMLElement>();
   $effect(() => { if (nav.sub === "plugins") open = "plugins"; });
+  $effect(() => {
+    if (!open || !panel) return;
+    panel.focus({ preventScroll: true });
+    panel.scrollIntoView({ block: "start", behavior: "instant" });
+  });
+
+  async function backToConnections() {
+    const previous = open;
+    open = "";
+    await tick();
+    document.getElementById(`connection-toggle-${previous}`)?.focus();
+  }
   let testing = $state("");
-  let results = $state<Record<string, { ok: boolean; text: string; items?: string[] }>>({});
+  let results = $state<Record<string, { ok: boolean; text: string; items?: string[]; bot?: string; guild?: string; channel?: string; audio?: string }>>({});
   let show = $state<Record<string, boolean>>({});
 
   // Значения формы — отдельно от сохранённых: «Проверить» не сохраняет, «Сохранить» не проверяет.
@@ -26,9 +43,10 @@
     bot_token: get("discord.bot_token", ""), guild_id: get("discord.guild_id", ""),
     user_id: get("discord.user_id", ""), channel_id: get("discord.channel_id", ""),
   });
-  function saveDiscord() {
-    for (const [key, value] of Object.entries(discord)) set("discord." + key, value.trim());
-    toast("Сохранено", "success");
+  async function saveDiscord() {
+    for (const [key, value] of Object.entries(discord)) set("discord." + key, value.trim(), false);
+    await saveNow();
+    if (app.core?.running) await api.reloadSettings();
   }
 
   const cards = $derived([
@@ -36,8 +54,8 @@
       state: get("smarthome.enabled", false) ? (ha.url || yandex.token ? "on" : "need") : "off", where: "Ваша локальная сеть или облако Яндекса" },
     { id: "obs", icon: Clapperboard, title: "OBS Studio", about: "Запись, повторы, сцены, источники и микрофон через WebSocket OBS.",
       state: obs.url ? "on" : "off", where: "На этом компьютере, WebSocket" },
-    { id: "discord", icon: Headphones, title: "Discord", about: "Горячие клавиши для звука, проверка голосового состояния и сообщения через бота.",
-      state: discord.guild_id && discord.user_id ? "on" : "manual", where: "Приложение Discord и ваш сервер" },
+    { id: "discord", icon: Headphones, title: "Discord", about: "Голосовой разговор с персонажем, управление звуком и уведомления через бота.",
+      state: discord.guild_id && discord.user_id ? "configured" : "manual", where: "Приложение Discord и ваш сервер" },
     { id: "steam", icon: Gamepad2, title: "Steam", about: "Читает библиотеку и запускает игры по названию: «запусти ведьмака».", state: "auto", where: "На этом компьютере" },
     { id: "phone", icon: Smartphone, title: "Телефон", about: "Android-клиент и пульт в браузере: команды, текст, статус и остановка. Android также воспроизводит голосовой ответ с ПК.",
       state: get("companion.enabled", false) ? "on" : "off", where: "Ваша Wi-Fi сеть; ПК должен быть включён" },
@@ -48,7 +66,7 @@
     { id: "mcp", icon: Puzzle, title: "Внешние инструменты (MCP)", about: "Свои сервисы и программы по протоколу MCP. Для опытных.",
       state: get("integrations.enabled", false) ? "on" : "off", where: "Как настроите" },
   ]);
-  const stateText: Record<string, [string, string]> = { on: ["Включено", "ok"], off: ["Выключено", ""], need: ["Нужна настройка", "warn"], auto: ["Определяется автоматически", "plain"], manual: ["По запросу", "plain"] };
+  const stateText: Record<string, [string, string]> = { on: ["Включено", "ok"], off: ["Выключено", ""], need: ["Нужна настройка", "warn"], auto: ["Определяется автоматически", "plain"], manual: ["По запросу", "plain"], configured: ["Данные указаны", "plain"] };
 
   async function test(kind: string, body: Record<string, string>) {
     if (!app.core?.running) { results[kind] = { ok: false, text: "Сначала включите Джарвиса — проверку делает ядро" }; return; }
@@ -80,12 +98,18 @@
       <p class="about">{uiText(c.about)}</p>
       <p class="where dim">{uiText(c.where)}</p>
       {#if c.state !== "auto" && c.state !== "soon"}
-        <button class="btn sm" aria-expanded={open === c.id} onclick={() => (open = open === c.id ? "" : c.id)}>{uiText(open === c.id ? "Свернуть" : "Настроить")}</button>
+        <button class="btn sm" id={`connection-toggle-${c.id}`} aria-expanded={open === c.id}
+          aria-controls={open === c.id ? "connection-panel" : undefined}
+          onclick={() => (open = open === c.id ? "" : c.id)}>{uiText(open === c.id ? "Свернуть" : "Настроить")}</button>
       {/if}
     </article>
   {/each}
 </div>
 
+{#if open}
+<div id="connection-panel" class="connection-panel" role="region" tabindex="-1"
+  aria-label={uiText(cards.find((card) => card.id === open)?.title ?? "Подключения")} bind:this={panel}>
+  <button class="btn ghost sm return" onclick={backToConnections}><ArrowUp size={14} />{uiText("К списку подключений")}</button>
 {#if open === "home"}
   <section class="card fade-in">
     <div class="card-head"><h3><Lightbulb size={18} />{uiText(" Умный дом")}</h3><Toggle label={uiText("Умный дом включён")} checked={get("smarthome.enabled", false)} onchange={(v) => set("smarthome.enabled", v)} /></div>
@@ -136,7 +160,7 @@
       <label class="field"><span>{uiText("Звук в Discord")}</span><input bind:value={discord.deafen} /></label>
     </div>
     <h3>{uiText("Бот Discord")}</h3>
-    <p class="about">{uiText("Добавьте своего бота на сервер. Для чтения звука ему нужен доступ к голосовому каналу. Для сообщений укажите текстовый канал и разрешите боту туда писать.")}</p>
+    <p class="about">{uiText("Добавьте бота на сервер и дайте ему права просмотра, входа и разговора в голосовом канале. ID текстового канала нужен для уведомлений.")}</p>
     <div class="form">
       <label class="field"><span>{uiText("Токен бота")}</span><input type="password" autocomplete="off" bind:value={discord.bot_token} /></label>
       <label class="field"><span>{uiText("ID сервера")}</span><input inputmode="numeric" bind:value={discord.guild_id} /></label>
@@ -144,11 +168,22 @@
       <label class="field"><span>{uiText("ID канала для сообщений")}</span><input inputmode="numeric" bind:value={discord.channel_id} /></label>
     </div>
     <div class="actions">
-      <button class="btn" disabled={testing === "discord" || !discord.guild_id || !discord.user_id} onclick={() => test("discord", discord)}>{uiText(" Проверить")}</button>
-      <button class="btn primary" onclick={saveDiscord}>{uiText("Сохранить")}</button>
+      <button class="btn" disabled={!!testing} onclick={() => test("discord", discord)}>
+        {#if testing === "discord"}<LoaderCircle size={15} class="spin" />{/if}{uiText("Проверить бота и канал")}
+      </button>
+      <button class="btn primary" onclick={() => saveDiscord().then(() => toast("Сохранено", "success")).catch(toastError)}>{uiText("Сохранить")}</button>
     </div>
-    {#if results.discord}<div class="notice {results.discord.ok ? 'ok' : 'bad'}">{uiText(results.discord.text)}</div>{/if}
+    {#if results.discord}
+      <div class="notice {results.discord.ok ? 'ok' : 'bad'}" role="status">
+        <div>
+          <div>{uiText(results.discord.text)}</div>
+          {#if results.discord.bot}<div class="dim" data-i18n="off">{results.discord.bot} · {results.discord.guild}{results.discord.channel ? ` · ${results.discord.channel}` : ""}</div>{/if}
+          {#if results.discord.audio}<div class="dim">{uiText(results.discord.audio)}</div>{/if}
+        </div>
+      </div>
+    {/if}
   </section>
+  <DiscordVoice save={saveDiscord} />
 {:else if open === "phone"}
   <section class="card fade-in">
     <div class="card-head"><h3><Smartphone size={18} />{uiText(" Телефон")}</h3><Toggle label={uiText("Пульт для телефона")} checked={get("companion.enabled", false)} onchange={(v) => set("companion.enabled", v)} /></div>
@@ -189,16 +224,21 @@
     {#if results.telegram}<div class="notice {results.telegram.ok ? 'ok' : 'bad'}">{uiText(results.telegram.text)}</div>{/if}
     <PairedDevices kind="telegram" />
   </section>
+  <TelegramAccount />
 {:else if open === "plugins"}
   <div class="fade-in"><Plugins /></div>
 {:else if open === "mcp"}
   <div class="fade-in"><Integrations /></div>
 {/if}
+</div>
+{/if}
 
 <style>
+  .connection-panel { min-block-size: calc(100vh - 100px); scroll-margin-block-start: 12px; outline: none; }
+  .return { margin-bottom: 10px; }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
     gap: 12px;
     margin-bottom: 16px;
   }

@@ -1,12 +1,16 @@
+import hashlib
+import http.client
 import os
 from pathlib import Path
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from shelter_core import browser_episode
+from shelter_core import llm
 from shelter_core import media
 from shelter_core import neural
 from shelter_core import setup_tool
@@ -51,6 +55,123 @@ class RecoveryTests(unittest.TestCase):
             setup_tool.pull_model("embeddinggemma")
         self.assertEqual(pull.call_count, 2)
         self.assertEqual(emit.call_args.kwargs["stage"], "retry")
+
+    def test_ollama_reports_incompatible_daemon_without_network_retry(self):
+        with (patch.object(setup_tool, "_ollama_alive", return_value="0.1"),
+              patch.object(setup_tool, "ollama_models", return_value=[]),
+              patch.object(setup_tool, "_pull_model_once",
+                           side_effect=RuntimeError("pull model manifest: 412")) as pull):
+            with self.assertRaisesRegex(RuntimeError, "Обновите Ollama"):
+                setup_tool.pull_model("gemma4:e4b")
+            pull.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Windows job restriction")
+    def test_ollama_retries_access_denied_with_inherited_job(self):
+        denied = PermissionError(13, "Access denied", None, 5)
+        with (patch.object(setup_tool, "_ollama_alive", side_effect=[None, "0.40"]),
+              patch.object(setup_tool, "ollama_executable", return_value="ollama.exe"),
+              patch.object(setup_tool, "ollama_models", return_value=["gemma4:e4b"]),
+              patch.object(setup_tool.subprocess, "Popen", side_effect=[denied, None]) as popen):
+            setup_tool.pull_model("gemma4:e4b")
+        self.assertEqual(popen.call_count, 2)
+        self.assertNotEqual(popen.call_args_list[0].kwargs["creationflags"], popen.call_args.kwargs["creationflags"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows job restriction")
+    def test_core_ollama_start_uses_same_access_denied_recovery(self):
+        denied = PermissionError(13, "Access denied", None, 5)
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(llm, "ROOT_DIR", temp),
+              patch.object(llm, "_ollama_process", None),
+              patch.object(llm, "_ollama_alive", side_effect=[False, True]),
+              patch.object(setup_tool, "ollama_executable", return_value="ollama.exe"),
+              patch.object(setup_tool.subprocess, "Popen", side_effect=[denied, SimpleNamespace()]) as popen):
+            self.assertTrue(llm.ensure_ollama({"url": "http://127.0.0.1:12345/api/chat"}))
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(popen.call_args.kwargs["env"]["OLLAMA_HOST"], "127.0.0.1:12345")
+        self.assertNotEqual(popen.call_args_list[0].kwargs["creationflags"], popen.call_args.kwargs["creationflags"])
+
+    def test_vosk_falls_back_and_reuses_only_verified_manual_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "vosk.zip"
+            archive.write_bytes(b"partial")
+
+            def download(component, url, destination, attempts):
+                if url == "primary":
+                    raise RuntimeError("offline")
+                Path(destination).write_bytes(b"verified")
+
+            with (patch.object(setup_tool, "VOSK_SHA256", hashlib.sha256(b"verified").hexdigest()),
+                  patch.object(setup_tool, "download", side_effect=download) as fetch):
+                setup_tool._vosk_archive("primary", str(archive))
+                setup_tool._vosk_archive("primary", str(archive))
+            self.assertEqual([call.args[1] for call in fetch.call_args_list], ["primary", setup_tool.VOSK_MIRROR])
+
+    def test_incomplete_http_body_retries_the_component_download(self):
+        with (patch.object(setup_tool, "_download_once", side_effect=[http.client.IncompleteRead(b"part"), None]) as fetch,
+              patch.object(setup_tool.time, "sleep"), patch.object(setup_tool, "emit")):
+            setup_tool.download("vosk", "https://example.org/vosk.zip", "vosk.zip", attempts=2)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_import_vosk_verifies_the_selected_file_and_leaves_it_in_place(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            selected = root / "Downloaded speech (1).zip"
+            selected.write_bytes(b"wrong archive")
+            good = root / "original.zip"
+            names = ("am/final.mdl", "conf/model.conf", "graph/HCLr.fst", "graph/Gr.fst")
+            with zipfile.ZipFile(good, "w") as archive:
+                for name in names:
+                    archive.writestr("vosk-model/" + name, b"fixture")
+            checksum = hashlib.sha256(good.read_bytes()).hexdigest()
+            models = root / "models"
+            with (patch.object(setup_tool, "MODELS", str(models)),
+                  patch.object(setup_tool, "DOWNLOADS", str(models / "_download")),
+                  patch.object(setup_tool, "VOSK_SHA256", checksum), patch.object(setup_tool, "download") as download):
+                with self.assertRaisesRegex(RuntimeError, "оригинальным архивом Vosk"):
+                    setup_tool.import_vosk(selected)
+                self.assertFalse((models / "vosk-ru").exists())
+                self.assertEqual(selected.read_bytes(), b"wrong archive")
+                selected.write_bytes(good.read_bytes())
+                setup_tool.import_vosk(selected)
+                self.assertTrue(setup_tool.model_complete(models / "vosk-ru", "vosk"))
+                self.assertEqual(good.read_bytes(), selected.read_bytes())
+                download.assert_not_called()
+
+    def test_failed_microphone_open_can_reconnect_without_restarting_core(self):
+        from shelter_core import main
+
+        error = main.sd.PortAudioError("no audio device")
+        capture = SimpleNamespace(stream=None, last_block=0)
+        stop = SimpleNamespace(wait=lambda *_: False)
+        statuses = []
+
+        def connect(cap, config):
+            statuses.append(main.WORKERS.get("microphone", {}).get("state"))
+            if len(statuses) == 1:
+                raise error
+            cap.stream = object()
+            stop.wait = lambda *_: True
+
+        with (patch.object(main, "WORKERS", {}), patch.object(main, "start_capture", side_effect=connect),
+              patch.object(main.bus, "publish") as publish):
+            main.watch_capture(capture, {}, None, stop)
+            self.assertEqual(statuses, [None, "error"])
+            self.assertEqual(main.WORKERS["microphone"]["state"], "running")
+            publish.assert_called_once()
+
+    def test_incomplete_piper_stops_before_native_init(self):
+        from shelter_core import voice
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "models/piper/ruslan"
+            (folder / "espeak-ng-data").mkdir(parents=True)
+            (folder / "voice.onnx").write_bytes(b"not used")
+            (folder / "tokens.txt").write_text("test", encoding="utf-8")
+            with (patch.object(voice, "ROOT_DIR", temp), patch.object(voice, "_piper", None),
+                  patch.dict("sys.modules", {"sherpa_onnx": None})):
+                self.assertEqual(voice._available_piper(), [])
+                with self.assertRaisesRegex(FileNotFoundError, "Неполный комплект"):
+                    voice._piper_model("ruslan")
 
     def test_missing_custom_recording_is_not_downloaded_or_overwritten(self):
         voice = SimpleNamespace(CLONE_URL="")

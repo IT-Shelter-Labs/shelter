@@ -37,10 +37,11 @@ def reload(config):
     ui = config.get("ui") or {}
     if "ui" in applied:
         from shelter_core import actions
-        actions.AVATAR.refresh_options(config)
         if ui.get("layout") != old_ui.get("layout"):
             from shelter_core import display
             display.set_mode(config, ui.get("layout", "auto"))
-        elif (ui.get("monitor"), ui.get("position")) != (old_ui.get("monitor"), old_ui.get("position")):
+        else:
+            actions.AVATAR.refresh_options(config)
+        if (ui.get("monitor"), ui.get("position")) != (old_ui.get("monitor"), old_ui.get("position")):
             actions.place_hud(int(ui.get("monitor") or 0), ui.get("position") or "")
     return {"applied": applied}

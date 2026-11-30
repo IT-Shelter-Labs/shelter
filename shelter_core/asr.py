@@ -15,6 +15,8 @@ Silero VAD отличает речь от щелчков клавиатуры, �
 from shelter_core.paths import ROOT_DIR
 
 import difflib
+from functools import lru_cache
+import json
 import os
 import re
 import time
@@ -98,6 +100,37 @@ def transcribe(samples):
     stream.accept_waveform(SR, np.concatenate([samples, np.zeros(SR // 2, dtype=np.float32)]))
     _recognizer.decode_stream(stream)
     return normalize(stream.result.text)
+
+
+@lru_cache(maxsize=1)
+def _recording_vosk(path):
+    from vosk import Model, SetLogLevel
+    SetLogLevel(-1)
+    return Model(path)
+
+
+def transcribe_recording(samples, config, *, phrases=()):
+    """Decode a complete channel recording, including installations using Vosk alone."""
+    if len(samples) < SR // 5:
+        return ""
+    if load(config) is not None:
+        return transcribe(samples)
+    from vosk import KaldiRecognizer
+    path = (config.get("wake") or {}).get("model_path") or os.path.join(ROOT, "models", "vosk-ru")
+    if not os.path.isabs(path):
+        path = os.path.join(ROOT, path)
+    if not os.path.isdir(path):
+        raise RuntimeError("Установите модель распознавания речи Vosk в «Компонентах».")
+    model = _recording_vosk(path)
+    grammar = [json.dumps([*phrases, "[unk]"], ensure_ascii=False)] if phrases else []
+    decoder = KaldiRecognizer(model, SR, *grammar)
+    audio = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+    segments = []
+    for batch in np.array_split(audio, max(1, len(audio) // 4000)):
+        if decoder.AcceptWaveform(batch.tobytes()):
+            segments.append(json.loads(decoder.Result()).get("text", ""))
+    segments.append(json.loads(decoder.FinalResult()).get("text", ""))
+    return normalize(" ".join(segments))
 
 
 def strip_wake(text, wake_words):

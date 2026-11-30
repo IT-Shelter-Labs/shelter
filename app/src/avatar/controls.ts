@@ -1,7 +1,8 @@
 import { translate } from '../lib/i18n';
 import { language } from '../lib/language';
 type Commands = { post: (path: string, body: any) => Promise<any>; motion: (id: string) => void;
-  seat: (kind: string) => void; home: () => void; settings: () => void; menu: (open: boolean) => void };
+  seat: (kind: string) => void; home: () => void; settings: () => void; menu: (open: boolean) => void;
+  dismiss?: () => void };
 
 /** Local DOM controls never interpret model-generated text as HTML or commands. */
 export class Controls {
@@ -34,12 +35,17 @@ export class Controls {
     button('Встать', () => commands.seat('stand'));
     button('Вернуться домой', () => { this.close(); commands.home(); });
     button('Настройки персонажа', () => { this.close(); commands.settings(); });
+    if (commands.dismiss) button('Скрыть 3D-персонажа', () => { this.close(); commands.dismiss?.(); });
     button('Закрыть меню · Esc', () => this.close());
     this.root.addEventListener('pointerdown', e => e.stopPropagation());
     this.badge.id = 'companion-status'; this.badge.hidden = true;
     document.body.append(this.root);
     (document.getElementById('captions') ?? document.body).append(this.badge);
-    window.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); });
+    window.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      if (this.open) this.close();
+      else commands.dismiss?.();
+    });
     window.addEventListener('pointerdown', e => { if (!this.root.contains(e.target as Node)) this.close(); });
     window.addEventListener('blur', () => this.close());
     const refresh=()=>{

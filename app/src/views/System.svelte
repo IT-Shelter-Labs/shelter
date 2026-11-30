@@ -7,6 +7,7 @@
   import Setting from "../components/Setting.svelte";
   import Toggle from "../components/Toggle.svelte";
   import Diagnostics from "../components/Diagnostics.svelte";
+  import VoskRecovery from "../components/VoskRecovery.svelte";
   import { app, set, saveNow, toast, toastError } from "../lib/store.svelte";
   import { api, on, type SetupEvent } from "../lib/api";
 
@@ -24,7 +25,8 @@
     { id: "aec", title: "Подавление эха", hint: "Для колонок, ~15 МБ — включается в «Слухе»" },
     { id: "gigaam", title: "Точный слух GigaAM", hint: "Распознавание команд от Сбера, 170 МБ" },
     { id: "vad", title: "Фильтр шума Silero", hint: "1 МБ" },
-    { id: "piper", install: "piper:ruslan", title: "Лёгкий голос", hint: "Голос без видеокарты, 64 МБ" },
+    { id: "piper:ruslan", title: "Руслан · запасной голос Джарвиса", hint: "Голос без видеокарты, 64 МБ" },
+    { id: "piper:irina", title: "Ирина · запасной голос Пиппы", hint: "Голос без видеокарты, 64 МБ" },
     { id: "ollama", title: "Ollama", hint: "Движок для локальных моделей" },
   ];
 
@@ -59,9 +61,9 @@
     }
   }
 
-  function install(ids: string[]) {
+  function install(ids: string[], archive?: string) {
     busy = ids.join(",");
-    api.setupInstall(ids).catch((e) => {
+    api.setupInstall(ids, archive).catch((e) => {
       busy = null;
       toastError(e);
     });
@@ -71,7 +73,7 @@
     set("onboarded", false, false);
     await saveNow();
   }
-  const ok = (id: string) => !!check[id]?.ok;
+  const ok = (id: string) => id.startsWith("piper:") ? (check.piper?.voices ?? []).includes(id.slice(6)) : !!check[id]?.ok;
 </script>
 
 <h1>{uiText("Система и диагностика")}</h1>
@@ -93,9 +95,14 @@
       {#if ok(c.id)}
         <span class="chip ok"><span class="dot"></span>{uiText(" установлено")}</span>
       {:else}
-        <button class="btn" disabled={!!busy} onclick={() => install([c.install ?? c.id])}>{uiText("Установить")}</button>
+        <button class="btn" disabled={!!busy} onclick={() => install([c.id])}>{uiText("Установить")}</button>
       {/if}
     </Setting>
+    {#if c.id === "vosk" && check.python?.ok && !ok("vosk")}
+      <div class="archive">
+        <VoskRecovery disabled={!!busy} onArchive={(path) => install(["vosk"], path)} />
+      </div>
+    {/if}
   {/each}
   <Setting title={uiText("Фирменный голос (видеокарта)")} hint={uiText("Клонированный голос по образцу. Устанавливается в «Слух и голос» (≈5 ГБ, NVIDIA от 8 ГБ)")}>
     {#if ok("clone")}<span class="chip ok"><span class="dot"></span>{uiText(" установлено")}</span>{:else}<span class="chip">{uiText("не установлен")}</span>{/if}
@@ -122,6 +129,7 @@
 <p class="dim mono about">{uiText("Джарвис ")}{uiText(app.info?.version)}{uiText(" · ядро: ")}{uiText(app.core?.root)}</p>
 
 <style>
+  .archive { margin: 4px 0 12px; }
   .progress {
     padding-top: 10px;
     color: var(--accent-2);

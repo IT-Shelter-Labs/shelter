@@ -24,6 +24,7 @@ def calls(text, mode="hud"):
 class DisplayCommands(unittest.TestCase):
     def test_modes_by_voice(self):
         for text, mode in (("работай без окна", "hidden"), ("режим кругляша", "orb"),
+                           ("сверни Джарвиса", "hidden"), ("показывайся в углу", "orb"),
                            ("включи режим большое окно", "full"), ("покажи окно", "auto"),
                            ("автоматический режим", "auto")):
             self.assertEqual(display.mode_command(text)[0], mode, text)
@@ -38,6 +39,35 @@ class DisplayCommands(unittest.TestCase):
 
     def test_avatar_still_walks_itself(self):
         self.assertEqual(calls("перейди на второй монитор", mode="avatar")[0][0][0], "avatar")
+
+    def test_voice_resize_routes_to_active_presentation(self):
+        self.assertEqual(calls("уменьши себя в два раза")[0],
+                         [("display", 'resize | {"factor": 0.5}')])
+        self.assertEqual(calls("уменьши себя в два раза", mode="avatar")[0],
+                         [("avatar", '{"action": "resize", "factor": 0.5}')])
+        self.assertEqual(calls("уменьши размер персонажа в два раза", mode="avatar")[0],
+                         [("avatar", '{"action": "resize", "factor": 0.5}')])
+        self.assertEqual(calls("сделай персонажа чуть меньше", mode="avatar")[0],
+                         [("avatar", '{"action": "resize", "delta": -0.1}')])
+        self.assertEqual(calls("верни обычный размер")[0], [("display", 'resize | {"scale": 1.0}')])
+
+    def test_hidden_keeps_listening_and_hides_active_avatar(self):
+        from shelter_core import actions, tasks
+        from shelter_core.audio import LISTENING
+
+        config = {"ui": {"mode": "avatar", "layout": "auto"}}
+        with (patch.object(display, "remember", side_effect=lambda cfg, **ui: cfg["ui"].update(ui)),
+              patch.object(actions, "AVATAR") as avatar,
+              patch.object(actions, "close_hud"),
+              patch.object(actions, "run_action") as overlay,
+              patch.object(LISTENING, "is_set", return_value=True),
+              patch.object(tasks, "continue_dialogue") as continuation):
+            display.set_mode(config, "hidden")
+            self.assertEqual(config["ui"]["layout"], "hidden")
+            avatar.refresh_options.assert_called_once_with(config)
+            avatar.dismiss.assert_called_once()
+            overlay.assert_called_once()
+            continuation.assert_called_once()
 
 
 class Fullscreen(unittest.TestCase):

@@ -1,0 +1,13 @@
+{
+  "name": "shelter-discord-voice",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.17.0"
+  },
+  "dependencies": {
+    "@discordjs/voice": "1.0.0-dev.1795564932-32f16f4b6",
+    "discord.js": "14.28.1",
+    "opusscript": "0.0.8"
+  }
+}

@@ -1,6 +1,6 @@
 # Use and build Shelter
 
-**English** · [Русский](ru/GUIDE.md) · [日本語](ja/GUIDE.md) · [简体中文](zh-CN/GUIDE.md) · [Project overview](../README.md)
+**English** · [Русский](ru/GUIDE.md) · [日本語](ja/GUIDE.md) · [简体中文](zh-CN/GUIDE.md) · [Documentation by feature](README.md) · [Project overview](../README.md)
 
 ## Install and start
 
@@ -16,8 +16,15 @@ python3 tools/install_linux.py --light-recognition
 
 `--light-recognition` installs Vosk without GigaAM. Use `--directory` to choose a new installation directory. The archive includes the desktop executable and the native audio library. On Linux, volume uses `pactl` and media control uses `playerctl`. On Wayland, window control, global shortcuts, and selection capture are limited by the compositor. Start with **Speak** or text input. Linux build and startup have been checked in Ubuntu under WSL. Physical audio devices and desktop environments still need testing.
 
+### If setup stops
+
+- **Vosk.** Select **Download the Vosk archive**, then **Select downloaded archive**. The wizard verifies the ZIP and installs the model from it. If both sources are unavailable on your computer, download the file on another device and transfer it.
+- **Ollama.** `pull model manifest: 412` means the model needs a newer Ollama version. Update and open Ollama, then select **Retry**. If Windows reports access denied, start Ollama separately and check that you can write to the installation folder. You can also continue without downloading the local model. [Ollama on Windows](https://docs.ollama.com/windows)
+- **Microphone or voice.** You can continue with available components and add missing speech components later under **Settings → System and diagnostics → Components**. If the core fails to start, select **Copy report** and **Open core log** in the same section. On Linux, check the lightweight Piper voice installation if the log mentions `espeak-ng-data/phontab`. Shelter uses a short path to the eSpeak NG data when needed.
+
 ## Voice, characters, and workflows
 
+- Open **Commands → Voice commands** to search and copy supported examples. `Уменьши себя в два раза` halves the size, `Верни обычный размер` resets it, and `Показывайся в углу` switches to the compact reactor. Use `Работай без окна` to keep listening in the background and `Покажи окно` to restore the usual layout.
 - Open **Settings → Voice and hearing** to choose a microphone, recognizer, and voice. GigaAM and Vosk recognize Russian on desktop. Changing the UI language leaves the recognition language unchanged. An installed compatible speech extension can be selected here.
 - Open **Character** to select a preset or edit a copy. To install Pippa’s original appearance, open **3D model page**, download `08_Pippa.zip`, then use **Attach 3D appearance** on her card and select the archive. Use **Restore from a previous installation** to import existing character assets and the local Jarvis voice from a previous Shelter folder. [Pippa’s source and terms](https://booth.pm/ja/items/4613310) · [Asset credits](../THIRD_PARTY.md)
 - Shelter accepts self-contained humanoid VRM 0.x/1.0 models and VRMA animations. Use **Character** to import them and preserve the creator’s credit. The avatar menu and window controls depend on your platform. You can show the character continuously or only during a conversation.
@@ -33,7 +40,7 @@ python3 tools/install_linux.py --light-recognition
 ### Messaging and recording
 
 - **Telegram.** Pair your private chat with a code from **Connections → Telegram**. Use `/help` for the menu, `/scenarios` and `/run ID` for enabled scenarios, and `/stop` to stop your chat’s request. Confirm actions by replying in the same chat. `/voice on` enables voice replies. `/notify on` enables PC timers and reminders in that chat. Both settings accept `off`.
-- **Discord.** Set your Discord audio hotkeys, then add a bot token and your server and user IDs to verify audio state in voice channels the bot can access. Set a text channel ID to send messages to that server. In a saved scenario, use the assistant tool `discord` with `notify|message text`. [Discord voice API](https://docs.discord.com/developers/resources/voice)
+- **Discord voice and Telegram contacts.** Join a Discord voice channel with the bot and talk to the selected character. To message a Telegram contact, ask Shelter to draft a message, review the recipient and text, and confirm sending. [Setup and usage](CHANNELS.md)
 - **OBS.** Enable WebSocket in OBS and name your microphone as shown in the mixer. Shelter can list and switch scenes, show or hide a source in the active scene, mute the named microphone, report recording and replay buffer state, and return the path confirmed by OBS when saving a recording or replay. [OBS WebSocket protocol](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md)
 
 ## Android

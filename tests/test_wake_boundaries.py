@@ -14,6 +14,58 @@ from shelter_core import voice
 
 
 class WakeBoundary(unittest.TestCase):
+    def test_idle_microphone_never_dispatches_commands_with_legacy_quick_enabled(self):
+        unattended = (
+            "продолжи", "продолжай", "играй", "сними с паузы", "пауза", "поставь на паузу",
+            "дальше", "следующий", "следующая", "следующая песня", "следующий трек",
+            "следующее видео", "переключи", "предыдущий", "предыдущий трек",
+            "предыдущая песня", "назад", "верни", "громче", "погромче", "сделай громче",
+            "тише", "потише", "сделай тише", "стоп", "хватит", "хватит танцевать",
+            "открой браузер", "поставь таймер на пять минут", "отмени задачу",
+        )
+        for engine in ("vosk", "kws"):
+            with self.subTest(engine=engine), ExitStack() as stack:
+                stop = threading.Event()
+                events = queue.Queue()
+                phrases = iter(unattended)
+                source = types.SimpleNamespace(text="")
+
+                def input_block(timeout):
+                    try:
+                        source.text = next(phrases)
+                    except StopIteration:
+                        stop.set()
+                        raise queue.Empty from None
+                    return np.full(voice.CHUNK, .1, dtype=np.float32)
+
+                source.get = input_block
+
+                class Recognizer:
+                    def __init__(self, *args): pass
+                    def AcceptWaveform(self, pcm): return True
+                    def Result(self): return json.dumps({"text": source.text})
+                    def Reset(self): pass
+
+                fake = types.SimpleNamespace(Model=lambda _: None, KaldiRecognizer=Recognizer, SetLogLevel=lambda _: None)
+                stack.enter_context(patch.dict("sys.modules", {"vosk": fake}))
+                stack.enter_context(patch.object(asr, "load", return_value=None))
+                from shelter_core import wakeword, avatar_motion
+                stack.enter_context(patch.object(avatar_motion, "active_stop", side_effect=lambda text: text == "хватит танцевать"))
+                stack.enter_context(patch.object(wakeword, "available", return_value=True))
+                spotter = types.SimpleNamespace(count=1, stream=object, reset=lambda _: None,
+                                                feed=lambda *_: ["q:" + source.text.replace(" ", "_")])
+                construct = stack.enter_context(patch.object(wakeword, "Spotter", return_value=spotter))
+                for name in ("LISTENING", "SPEAKING", "THINKING", "ARM", "RESUME", "HEARING", "STOP_LISTENING"):
+                    stack.enter_context(patch.object(voice, name, threading.Event()))
+                stack.enter_context(patch.object(voice, "INBOX", queue.Queue()))
+                config = {"wake": {"model_path": "unused", "words": ["джарвис"], "engine": engine,
+                                   "vad": False, "quick": True, "barge_in": False},
+                          "llm": {"enabled": True}}
+                voice.listen(types.SimpleNamespace(vosk_queue=source, sample_rate=32000), config, events, stop)
+                self.assertTrue(events.empty(), list(events.queue))
+                if engine == "kws":
+                    construct.assert_called_once_with(["джарвис"], sensitivity=.5)
+
     def test_partial_wake_cannot_reuse_an_older_final_transcript(self):
         for giga, refined in ((None,''), (object(),'привет как дела'), (object(),'')):
             with self.subTest(refinement=giga is not None,empty=not refined), ExitStack() as stack:

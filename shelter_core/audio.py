@@ -86,11 +86,12 @@ class AudioCapture:
         # A saved name survives index changes after unplugging USB devices.
         if isinstance(self.device, dict):
             wanted = self.device.get("name")
+            preferred = self.device.get("index")
             matches = [i for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0 and d["name"] == wanted]
-            self.device = matches[0] if matches else None
+            self.device = preferred if preferred in matches else (matches[0] if matches else None)
         options = dict(device=self.device, channels=1, dtype="float32", blocksize=BLOCK_SIZE, callback=self._callback)
         try:
-            self.stream = sd.InputStream(samplerate=self.sample_rate, **options)
+            stream = sd.InputStream(samplerate=self.sample_rate, **options)
         except sd.PortAudioError:
             native = int(sd.query_devices(self.device, "input")["default_samplerate"])
             if native == self.sample_rate:
@@ -101,18 +102,25 @@ class AudioCapture:
                 self._native_ring = native_runtime.Ring(self.buffer_len) if native_runtime.LIBRARY else None
                 self._buf = None if self._native_ring else np.zeros(self.buffer_len, np.float32)
                 self._write = 0
-            self.stream = sd.InputStream(samplerate=native, **options)
-        self.stream.start()
+            stream = sd.InputStream(samplerate=native, **options)
+        try:
+            stream.start()
+        except sd.PortAudioError:
+            stream.close()
+            raise
         self.last_block = time.monotonic()
+        self.stream = stream
 
     def stop(self):
         if self.echo is not None:
             self.echo.close()
             self.echo = None
         if self.stream is not None:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+            stream, self.stream = self.stream, None
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
     def get_window(self, seconds_before, seconds_after):
         """Окно вокруг события, которое случилось seconds_after секунд назад.

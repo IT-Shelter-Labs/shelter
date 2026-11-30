@@ -60,7 +60,6 @@ wake:
     enabled: false
     mode: soft            # soft — гостю только вопросы; strict — гостя не слушать
     threshold: 0.46       # выше — строже к чужим, но может не узнать вас
-  quick: true             # без имени, если что-то играет: «пауза», «дальше», «громче»
   vad:
     enabled: true
     engine: silero        # silero — нейросеть, отличает голос от шума | energy — порог громкости
