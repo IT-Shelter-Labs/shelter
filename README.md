@@ -5,9 +5,9 @@
 ![Shelter with its desktop interface, Pippa, Yuki, Jarvis, and Manju](docs/media/shelter-cover-characters.webp)
 
 <p align="center">
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.8/Shelter-0.1.0-alpha.8-windows-x64-setup.exe"><img src="docs/media/download-windows.png" width="190" height="58" alt="Download Windows 10/11 x64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.8/Shelter-0.1.0-alpha.8-linux-x86_64.tar.gz"><img src="docs/media/download-linux.png" width="190" height="58" alt="Download Linux x86_64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.7/Shelter-0.1.0-alpha.7-android-test.apk"><img src="docs/media/download-android.png" width="190" height="58" alt="Download Shelter for Android"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-windows-x64-setup.exe"><img src="docs/media/download-windows.png" width="190" height="58" alt="Download Windows 10/11 x64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-linux-x86_64.tar.gz"><img src="docs/media/download-linux.png" width="190" height="58" alt="Download Linux x86_64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-android-test.apk"><img src="docs/media/download-android.png" width="190" height="58" alt="Download Shelter for Android"></a>
 </p>
 
 [Game mods ZIP](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.3/Shelter-0.1.0-alpha.3-game-mods.zip) · [Jarvis v4 voice weights](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.5/Shelter-Jarvis-voice-v4.safetensors) · [All releases](https://github.com/IT-Shelter-Labs/shelter/releases)

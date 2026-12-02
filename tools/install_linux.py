@@ -8,8 +8,42 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from export_public import ROOT, export
+from apply_linux_update import bundled, replace_files
+
+
+def install_desktop(desktop, target):
+    executable = target / "shelter-desktop"
+    shutil.copy2(desktop, executable)
+    executable.chmod(0o755)
+    native = ROOT / "bin" / "libjarvis_native.so"
+    if native.is_file():
+        (target / "bin").mkdir(exist_ok=True)
+        shutil.copy2(native, target / "bin" / native.name)
+
+
+def reinstall(target, desktop):
+    if not desktop or not (target / "shelter").is_file() or not (target / "shelter-desktop").is_file():
+        raise ValueError("The existing folder is not a desktop Shelter installation")
+    with tempfile.TemporaryDirectory(prefix=".shelter-reinstall-", dir=target) as temporary:
+        staging = Path(temporary)
+        exported = staging / "source"
+        export(exported)
+        install_desktop(desktop, exported)
+        for item in exported.rglob("*"):
+            if item.is_file() and not bundled(item.relative_to(exported)):
+                item.unlink()
+        replace_files(target, exported, staging / "backup")
+
+
+def config_options(target, automatic, reset):
+    if automatic is not None:
+        (target / "update-policy").write_text("on\n" if automatic else "off\n", encoding="ascii")
+    if reset:
+        # The desktop takes an atomic backup when it next opens with the core stopped.
+        (target / ".reset-shelter-profile").touch()
 
 
 def main():
@@ -22,6 +56,9 @@ def main():
     parser.add_argument("--desktop-binary", type=Path, default=included if included.is_file() else None,
                         help="use a prebuilt Linux desktop executable")
     parser.add_argument("--light-recognition", action="store_true", help="use Vosk without downloading GigaAM")
+    parser.add_argument("--automatic-updates", action=argparse.BooleanOptionalAction, default=None,
+                        help="download desktop updates automatically")
+    parser.add_argument("--reset-profile", action="store_true", help="archive the current profile on the next launch")
     args = parser.parse_args()
     if sys.platform != "linux" or sys.version_info < (3, 11):
         parser.error("Linux and Python 3.11 or newer are required")
@@ -45,10 +82,20 @@ def main():
     desktop = args.desktop_binary.expanduser().resolve() if args.desktop_binary else None
     if desktop and not desktop.is_file():
         parser.error("the desktop executable does not exist")
+    if target.exists():
+        try:
+            reinstall(target, desktop)
+            config_options(target, args.automatic_updates, args.reset_profile)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"Updated. Start: {target / 'shelter'}")
+        return
     try:
         export(target)
     except ValueError as error:
         parser.error(str(error))
+    (target / "config.yaml").unlink()
+    config_options(target, args.automatic_updates, False)
 
     def run(*command):
         subprocess.run(command, cwd=target, check=True)
@@ -70,13 +117,7 @@ def main():
     except subprocess.CalledProcessError:
         raise SystemExit(f"Installation interrupted. See output above. Partial installation: {target}") from None
     if desktop:
-        executable = target / "shelter-desktop"
-        shutil.copy2(desktop, executable)
-        executable.chmod(0o755)
-        native = ROOT / "bin" / "libjarvis_native.so"
-        if native.is_file():
-            (target / "bin").mkdir(exist_ok=True)
-            shutil.copy2(native, target / "bin" / native.name)
+        install_desktop(desktop, target)
         command = 'exec "$root/shelter-desktop" "$@"'
     else:
         command = 'exec "$root/.venv/bin/python" "$root/main.py" "$@"'

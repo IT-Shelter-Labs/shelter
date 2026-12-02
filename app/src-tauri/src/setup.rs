@@ -18,9 +18,13 @@ use crate::core::Core;
 const PYTHON_ZIP: &str = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip";
 const GET_PIP: &str = "https://bootstrap.pypa.io/get-pip.py";
 static INSTALLING: AtomicBool = AtomicBool::new(false);
-struct InstallGuard;
+pub struct InstallGuard;
 impl Drop for InstallGuard {
     fn drop(&mut self) { INSTALLING.store(false, Ordering::Release); }
+}
+pub fn reserve() -> Option<InstallGuard> {
+    INSTALLING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok().map(|_| InstallGuard)
 }
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -150,11 +154,9 @@ pub fn install(app: AppHandle, core: Arc<Core>, components: Vec<String>, vosk_ar
     if vosk_archive.is_some() && components.as_slice() != ["vosk"] {
         return Err("Выберите архив отдельно для Vosk.".into());
     }
-    if INSTALLING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return Err("Установка уже идёт. Дождитесь её завершения.".into());
-    }
+    let guard = reserve().ok_or("Установка уже идёт. Дождитесь её завершения.")?;
     std::thread::spawn(move || {
-        let _guard = InstallGuard;
+        let _guard = guard;
         let mut failed = 0;
         let rest: Vec<String> = components.iter().filter(|c| c.as_str() != "python").cloned().collect();
         if components.iter().any(|c| c == "python") || core.python().is_none() {

@@ -325,10 +325,10 @@ def _wait_for_clone():
     return clone_ready(0.5)
 
 
-def synthesize_chunks(text, *, cache=True):
+def synthesize_chunks(text, *, cache=True, require_clone=False):
     """Фраза -> порции (частота, int16) с эффектом голоса персонажа («робот»)."""
     effect = make_effect(EFFECT)
-    for rate, chunk in _synthesize_raw(text, cache=cache):
+    for rate, chunk in _synthesize_raw(text, cache=cache, require_clone=require_clone):
         yield (rate, effect(rate, chunk)) if effect else (rate, chunk)
 
 
@@ -362,7 +362,7 @@ def make_effect(name):
     return _Robot() if name == "robot" else None
 
 
-def _synthesize_raw(text, *, cache=True):
+def _synthesize_raw(text, *, cache=True, require_clone=False):
     """Фраза -> порции (частота, int16). Порядок: кэш, клон потоком, silero.
 
     Короткие фразы попадают в кэш: «Да, сэр» второй раз не синтезируется.
@@ -370,6 +370,8 @@ def _synthesize_raw(text, *, cache=True):
     tasks.check()
     from shelter_core import personas
     text = prepare_for_speech(personas.rewrite(text))      # «Готово, сэр» — словами персонажа
+    if require_clone and ENGINE != "clone":
+        raise RuntimeError("Для этой проверки включите «Голос персонажа · Qwen».")
     if ENGINE == "plugin":
         from shelter_core import plugin_extensions
         yield plugin_extensions.synthesize(text, PLUGIN_TTS)
@@ -401,6 +403,8 @@ def _synthesize_raw(text, *, cache=True):
             return
         except Exception as error:
             tasks.check()  # отменённая подготовка не должна запускать запасной синтез
+            if require_clone:
+                raise RuntimeError("Qwen не смог озвучить фразу. Проверьте журнал голоса.") from error
             if not parts:
                 print(f"[tts] клон не ответил ({error}) — говорю запасным голосом")
             else:
@@ -412,6 +416,8 @@ def _synthesize_raw(text, *, cache=True):
                 _save(path, sample_rate, parts)
             if parts:
                 return
+    if require_clone:
+        raise RuntimeError("Голос Qwen не готов. Проверьте образец и состояние модели.")
     tasks.check()
     audio = _silero(text) if ENGINE == "silero" else _fallback(text)
     # Запасной голос в кэш клона не кладём: иначе он там останется навсегда.
@@ -742,7 +748,7 @@ def say(text, file=None):
                 _sessions.discard(token)
 
 
-def speak_stream(sentences):
+def speak_stream(sentences, *, require_clone=False):
     """Озвучить поток предложений без пауз между ними.
 
     Синтез идёт впереди воспроизведения: пока звучит первая фраза, следующая
@@ -788,7 +794,9 @@ def speak_stream(sentences):
                     for fragment in split_for_speech(sentence):
                         token.check()
                         generated = 0
-                        for rate, samples in synthesize_chunks(fragment):
+                        chunks = (synthesize_chunks(fragment, require_clone=True)
+                                  if require_clone else synthesize_chunks(fragment))
+                        for rate, samples in chunks:
                             token.check()
                             if not len(samples):
                                 continue

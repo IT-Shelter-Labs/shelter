@@ -21,7 +21,7 @@
     loadState = "loading";
     try {
       const result = await invoke<Record<"stt" | "tts", Provider[]>>("core_post", { path: "/api/plugins", body: { op: "extensions" } });
-      if (current === request) { providers = result[kind]; loadState = "ready"; }
+      if (current === request) { providers = result[kind] ?? []; loadState = "ready"; }
     } catch {
       if (current === request) { providers = []; loadState = "error"; }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.10"
 description = "Shelter desktop application"
 authors = ["IT Shelter"]
 license = "MIT"
@@ -33,6 +33,9 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
 parking_lot = "0.12"
 anyhow = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tauri-plugin-global-shortcut = "2"

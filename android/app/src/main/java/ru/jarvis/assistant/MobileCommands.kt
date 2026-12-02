@@ -1,15 +1,11 @@
 package ru.jarvis.assistant
 
-import android.content.Context
-import android.media.AudioManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-internal class MobileCommands(context: Context, private val history: History) {
-    private val audio = context.getSystemService(AudioManager::class.java)
+internal class MobileCommands(private val history: History) {
     private val remember = Regex("^(?:запомни|remember)(?:[, :]+(.*))?$", RegexOption.IGNORE_CASE)
-    private val volume = Regex("(?:громкость(?: на)?|volume(?: to)?) (\\d{1,3})(?: процентов|%)?")
 
     fun answer(question: String): String? {
         val query = question.lowercase().replace('ё', 'е').trim().trimEnd('.', '?', '!')
@@ -32,11 +28,6 @@ internal class MobileCommands(context: Context, private val history: History) {
             else -> null
         }
         if (format != null) return SimpleDateFormat(format, locale).format(Date())
-        volume.matchEntire(query)?.let {
-            val percent = it.groupValues[1].toInt().coerceIn(0, 100)
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * percent / 100, 0)
-            return if (english) "Volume: $percent%." else "Громкость — $percent процентов."
-        }
         return null
     }
 }

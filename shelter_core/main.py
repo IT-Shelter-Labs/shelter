@@ -68,10 +68,14 @@ def _merge(base, extra):
 def load_config(path=CONFIG_PATH):
     """config.yaml — значения по умолчанию (с комментариями, для продвинутых);
     data/settings.json — то, что человек выставил в приложении «Джарвис»."""
-    if path == CONFIG_PATH and not os.path.isfile(path):
-        path = os.path.join(ROOT_DIR, "config.public.yaml")
-    with open(path, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f) or {}
+    default_path = os.path.join(ROOT_DIR, "config.public.yaml")
+    config = {}
+    if path == CONFIG_PATH and os.path.isfile(default_path):
+        with open(default_path, encoding="utf-8") as f:
+            config = yaml.safe_load(f) or {}
+    if path != CONFIG_PATH or os.path.isfile(path) or not os.path.isfile(default_path):
+        with open(path, encoding="utf-8") as f:
+            _merge(config, yaml.safe_load(f) or {})
     try:
         import json
         with open(SETTINGS_PATH, encoding="utf-8") as f:
@@ -1452,6 +1456,7 @@ def core_status(config, cap):
         "speaking": voice.SPEAKING.is_set(),
         "thinking": THINKING.is_set(),
         "voice": voice.ENGINE,
+        "piper_voice": voice.PIPER_VOICE,
         "clone_ready": voice_status["phase"] == "ready" if voice_status else None,
         "voice_status": voice_status,
         "persona_sample": bool(voice.CLONE_REF.get("reference")),
@@ -1609,6 +1614,11 @@ def run(config, dry_run):
             if kind == "preview":
                 if not dry_run:
                     runner.submit([{"type": "say", "text": payload}])
+                continue
+            if kind == "preview_clone":
+                if not dry_run:
+                    runner.submit_lazy(lambda text=payload: voice.speak_stream([text], require_clone=True),
+                                       key="voice-preview", label="Проверка голоса Qwen")
                 continue
             if kind == "guest_ignored":
                 bus.publish("guest", text=str(payload))      # режим strict: чужой голос не слушаем

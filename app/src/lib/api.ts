@@ -18,6 +18,7 @@ export type CoreStatus = {
   speaking: boolean;
   thinking: boolean;
   voice: string;
+  piper_voice?: string;
   clone_ready: boolean | null;
   persona_sample?: boolean;
   voice_status?: { phase: string; reason: string } | null;
@@ -137,7 +138,23 @@ export type SetupEvent = {
   ok?: boolean;
 };
 
+export type UpdateStatus = {
+  supported: boolean;
+  automatic: boolean;
+  phase: "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "error";
+  version: string | null;
+  downloaded: number;
+  total: number;
+  error: string;
+};
+
 export const api = {
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<UpdateStatus>("update_check"),
+  updateDownload: () => invoke<UpdateStatus>("update_download"),
+  updateAutomatic: (enabled: boolean) => invoke<UpdateStatus>("update_automatic", { enabled }),
+  updateInstall: () => invoke<void>("update_install"),
+  resetProfile: () => invoke<void>("profile_reset"),
   appInfo: () => invoke<{ version: string; root: string; onboarded: boolean; minimized: boolean; platform: string; contextRequested?: boolean }>("app_info"),
   coreState: () => invoke<CoreState>("core_state"),
   coreStart: () => invoke<CoreState>("core_start"),
@@ -149,7 +166,7 @@ export const api = {
   ask: (text: string, session_id?: string) => invoke("core_post", { path: "/api/ask", body: { text, session_id } }),
   assistant: (q = "") => invoke<AssistantSnapshot>("core_get", { path: "/api/assistant?q=" + encodeURIComponent(q) }),
   assistantAction: <T = { ok: boolean }>(body: Record<string, unknown>) => invoke<T>("core_post", { path: "/api/assistant", body }),
-  say: (text: string) => invoke("core_post", { path: "/api/say", body: { text } }),
+  say: (text: string, clone = false) => invoke("core_post", { path: "/api/say", body: { text, clone } }),
   speaker: (action: "enroll" | "test" | "forget" | "status", seconds = 0) =>
     invoke<{ available?: boolean; enrolled?: boolean; seconds?: number; consistency?: number; score?: number; owner?: boolean; threshold?: number }>(
       "core_post", { path: `/api/speaker/${action}`, body: { seconds } }),
@@ -180,7 +197,7 @@ export const api = {
   timers: () => invoke<{ items: { id?: string; label: string; due: number; repeat?: string; kind?: string }[] }>("core_get", { path: "/api/avatar/timers" }),
   scenarios: () => invoke<ScenarioSnapshot>("core_get", { path: "/api/scenarios" }),
   scenarioOp: <T = any>(body: Record<string, unknown>) => invoke<T>("core_post", { path: "/api/scenarios", body }),
-  open: (what: "logs" | "folder" | "config" | "downloads") => invoke<void>("open_in_system", { what }),
+  open: (what: "logs" | "voice-log" | "folder" | "config" | "downloads") => invoke<void>("open_in_system", { what }),
 };
 
 export function on<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {

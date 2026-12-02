@@ -75,6 +75,30 @@ class SpeechOutput(unittest.TestCase):
             voice.say("Здравствуйте", file="sounds/does-not-exist.wav")
         speak.assert_called_once_with(["Здравствуйте"])
 
+    def test_clone_preview_cannot_play_the_fallback_voice(self):
+        sample = np.ones(160, np.int16)
+        with patch.object(voice, "_fallback", return_value=(16000, sample)) as fallback:
+            with patch.object(voice, "ENGINE", "files"):
+                self.assertEqual(next(voice.synthesize_chunks("Новая фраза", cache=False))[0], 16000)
+                with self.assertRaisesRegex(RuntimeError, "Qwen"):
+                    list(voice.synthesize_chunks("Проверка", cache=False, require_clone=True))
+            with patch.object(voice, "ENGINE", "clone"), patch.object(voice, "CLONE_REF", {}), \
+                    patch.object(voice, "clone_ready", return_value=True), \
+                    patch.object(voice, "_clone_chunks", side_effect=RuntimeError("offline")):
+                with self.assertRaisesRegex(RuntimeError, "Qwen"):
+                    list(voice.synthesize_chunks("Проверка", cache=False, require_clone=True))
+                self.assertEqual(next(voice.synthesize_chunks("Обычный ответ", cache=False))[0], 16000)
+            self.assertEqual(fallback.call_count, 2)
+
+    def test_clone_preview_uses_the_active_character_reference(self):
+        sample = np.ones(160, np.int16)
+        reference = {"reference": "data/personas/example/sample.wav", "reference_text": "Тест"}
+        with patch.object(voice, "ENGINE", "clone"), patch.object(voice, "CLONE_REF", reference), \
+                patch.object(voice, "clone_ready", return_value=True), \
+                patch.object(voice, "_clone_chunks", return_value=iter([(24000, sample)])) as clone:
+            self.assertEqual(next(voice.synthesize_chunks("Проверка", cache=False, require_clone=True))[0], 24000)
+            self.assertEqual(clone.call_args.args[1], reference)
+
     def test_capabilities_are_local_and_obey_enabled_tools(self):
         from shelter_core import fastpath
         tool = Mock(side_effect=AssertionError("help must not execute actions"))

@@ -15,10 +15,36 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
+internal enum class WakeLanguage(
+    val locale: String,
+    val label: String,
+    val model: String,
+    val directory: String,
+    val checksum: String,
+    val downloadLabel: String,
+    val callPhrases: List<String>,
+) {
+    Russian("ru-RU", "Русский", "vosk-model-small-ru-0.22", "ru",
+        "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4",
+        "Скачать пакет русской речи · 45 МБ", listOf("слушай помощник", "джарвис")),
+    English("en-US", "English", "vosk-model-small-en-us-0.15", "en",
+        "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
+        "Скачать пакет английской речи · 41 МБ", listOf("jarvis", "jar vis"));
+
+    companion object {
+        const val PREFERENCE = "wake_locale"
+    }
+}
+
 internal class ModelDownloads(private val context: Context) {
     val local = File(context.filesDir, "models/qwen3-0.6b.litertlm")
     val imported = File(context.filesDir, "models/assistant.litertlm")
-    val wake = File(context.filesDir, "wake/vosk-model-small-ru-0.22")
+    val wakeLanguage: WakeLanguage get() {
+        val saved = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getString(WakeLanguage.PREFERENCE, null)
+        return WakeLanguage.entries.firstOrNull { it.locale == saved } ?: WakeLanguage.Russian
+    }
+    val wake: File get() = wakeModel(wakeLanguage)
+    fun wakeModel(language: WakeLanguage) = File(context.filesDir, "wake/${language.model}")
 
     fun localIssue(): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return "Для локальной модели нужен Android 12 или новее."
@@ -47,7 +73,8 @@ internal class ModelDownloads(private val context: Context) {
         } finally { partial.delete() }
     }
 
-    suspend fun downloadWake(progress: (Int) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun downloadWake(language: WakeLanguage, progress: (Int) -> Unit) = withContext(Dispatchers.IO) {
+        val wake = wakeModel(language)
         val folder = wake.parentFile!!
         folder.mkdirs()
         require(folder.usableSpace > 210_000_000L) { "Освободите 210 МБ для пакета распознавания." }
@@ -56,8 +83,8 @@ internal class ModelDownloads(private val context: Context) {
         try {
             // The upstream model is also mirrored by Rhasspy. Pin its published file digest.
             fetch(
-                "https://huggingface.co/rhasspy/vosk-models/resolve/e7ac2109d134b5f2404ba95389b2fb51916d4cab/ru/vosk-model-small-ru-0.22.zip",
-                archive, 60_000_000L, progress, "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4",
+                "https://huggingface.co/rhasspy/vosk-models/resolve/e7ac2109d134b5f2404ba95389b2fb51916d4cab/${language.directory}/${language.model}.zip?download=true",
+                archive, 60_000_000L, progress, language.checksum,
             )
             staging.mkdirs()
             val root = staging.canonicalPath + File.separator

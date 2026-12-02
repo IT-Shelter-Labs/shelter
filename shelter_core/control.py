@@ -431,7 +431,14 @@ class ControlServer:
                     owner.events.put(("typed", {"text": text, "session_id": session}))
                     self._send(202, {"ok": True})
                 elif self.path == "/api/say" and text:
-                    owner.events.put(("preview", text))
+                    if data.get("clone") is True:
+                        from shelter_core import voice
+                        if voice.ENGINE != "clone" or voice.CLONE_REF.get("skip_clone") or not voice.clone_ready():
+                            self._send(409, {"error": "Голос Qwen ещё не готов к прослушиванию."})
+                            return
+                        owner.events.put(("preview_clone", text))
+                    else:
+                        owner.events.put(("preview", text))
                     self._send(202, {"ok": True})
                 elif self.path in ("/api/voice/record", "/api/voice/import"):
                     try:

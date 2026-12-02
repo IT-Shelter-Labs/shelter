@@ -15,6 +15,7 @@
   import SpeechExtensions from "../components/SpeechExtensions.svelte";
   import { app, get, set, toast, toastError } from "../lib/store.svelte";
   import { api, on, type AudioDevice, type SetupEvent } from "../lib/api";
+  import { appliedVoiceStatus, previewClone } from "../lib/voicePreview";
 
   let devices = $state<AudioDevice[]>([]);
   let installed = $state<Record<string, any>>({});
@@ -25,6 +26,7 @@
   let aecInstalling = $state(false);
   let unlisten: (() => void) | undefined;
   let testPhrase = $state("Добрый день, сэр. Все системы работают в штатном режиме.");
+  let testingVoice = $state(false);
   const checks = [
     {name:"Обычная речь",text:"Добрый день, сэр. Все системы работают в штатном режиме."},
     {name:"Числа и время",text:"Напоминание на 18:45. Температура −12 градусов, осталось 25% заряда и 16 ГБ памяти."},
@@ -88,10 +90,17 @@
   }
 
   async function testVoice() {
+    testingVoice = true;
     try {
-      await api.say(testPhrase);
+      if (get("tts.engine") === "clone") await previewClone(testPhrase, false, () => {});
+      else {
+        await appliedVoiceStatus();
+        await api.say(testPhrase);
+      }
     } catch (e) {
       toastError(e);
+    } finally {
+      testingVoice = false;
     }
   }
   function dictionary(raw:string, path:string) {
@@ -185,6 +194,12 @@
       <select value={get("tts.engine", "piper")} onchange={e=>set("tts.engine",e.currentTarget.value)}><option value="piper">{uiText("Piper · лёгкий")}</option><option value="silero">{uiText("Silero V5 · русский")}</option><option value="clone">{uiText("Голос персонажа · Qwen")}</option><option value="cloud">{uiText("Облачная озвучка")}</option><option value="files">{uiText("Свои записи + запасной голос")}</option>{#if get("tts.engine") === "plugin"}<option value="plugin">{uiText("Голос из дополнения")}</option>{/if}</select>
   </Setting>
   <SpeechExtensions kind="tts" />
+  {#if get("tts.engine") === "files"}
+    <p class="dim">{uiText("Свои записи звучат в заданных командах. Новые ответы и тестовая фраза используют запасной голос. Для озвучки по образцу выберите «Голос персонажа · Qwen».")}</p>
+  {/if}
+  {#if app.status?.piper_voice && (app.status.voice === "files" || app.status.voice === "piper" || (app.status.voice === "clone" && !app.status.clone_ready))}
+    <p class="dim">{uiText("Настроенный голос Piper")} · {uiText(piperVoices.find((v) => v.value === app.status?.piper_voice)?.label ?? app.status.piper_voice)}</p>
+  {/if}
   {#if get("tts.engine") === "cloud"}<CloudMedia mode="speech" />{/if}
   {#if get("tts.engine")==="silero"}
     <Setting title="Silero V5.6" hint={uiText(installed.silero?.ok ? "Установлен локально; автоматические ударения и буква ё" : "Дополнительный голос и PyTorch CPU устанавливаются только по этой кнопке. Лицензия модели CC BY-NC.")}>
@@ -218,8 +233,8 @@
   <Setting title={uiText("Русские тестовые фразы")} hint={uiText("Проверяйте числа, ударения и вопросы отдельно. Отзывы других пользователей не заменяют прослушивания вашего голоса.")}>
     <select aria-label={uiText("Категория проверки голоса")} bind:value={testPhrase}>{#each checks as c}<option value={c.text}>{uiText(c.name)}</option>{/each}</select>
   </Setting>
-  <Setting title={uiText("Проверить голос")} hint={uiText("Звучит текущий голос; после смены нажмите «Применить» вверху")}>
-    <button class="btn" onclick={testVoice} disabled={!app.core?.running}><Volume2 size={15} />{uiText(" Прослушать")}</button>
+  <Setting title={uiText("Проверить голос")} hint={uiText("Применяет выбранные настройки и озвучивает тестовую фразу.")}>
+    <button class="btn" onclick={testVoice} disabled={!app.core?.running || testingVoice}><Volume2 size={15} />{uiText(testingVoice ? "Готовлю голос…" : " Прослушать")}</button>
   </Setting>
 </div>
 

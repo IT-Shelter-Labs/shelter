@@ -389,7 +389,7 @@
     <Setting title={uiText("Фраза при превращении")}><input type="text" style="width:320px" bind:value={draft.switch_reply} placeholder={uiText("Теперь я Юки!")} /></Setting>
 
     <div class="caps sub">{uiText("Голос")}</div>
-    <Setting title={uiText("Образец голоса")} hint={uiText(draft.voice?.reference ? `${fileName(draft.voice.reference)} — клон говорит этим голосом (нужна видеокарта NVIDIA). Используйте только голос, на который у вас есть права` : "5–15 секунд чистой речи. Без образца — запасной голос ниже")}>
+    <Setting title={uiText("Образец голоса")} hint={uiText("5–15 секунд чистой речи. Чтобы новые ответы звучали по образцу, выберите «Голос персонажа · Qwen» в настройках голоса. Используйте образец с разрешения владельца.")}>
       <button class="btn" disabled={busy !== ""} onclick={() => sample("record")}><Mic size={14} /> {uiText(busy === "voice" ? "Слушаю…" : "Записать")}</button>
       <button class="btn" disabled={busy !== ""} onclick={() => sample("file")}><FileAudio size={14} />{uiText(" Из файла")}</button>
     </Setting>

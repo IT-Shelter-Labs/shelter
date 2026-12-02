@@ -10,11 +10,25 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 use serde_json::{json, Value};
 
 pub fn defaults(root: &Path) -> Value {
-    fs::read_to_string(root.join("config.yaml"))
-        .or_else(|_| fs::read_to_string(root.join("config.public.yaml")))
-        .ok()
+    let load = |name: &str| fs::read_to_string(root.join(name)).ok()
         .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
-        .unwrap_or_else(|| json!({}))
+        .filter(Value::is_object);
+    let mut baseline = load("config.public.yaml").unwrap_or_else(|| json!({}));
+    if let Some(custom) = load("config.yaml") {
+        merge(&mut baseline, custom);
+    }
+    baseline
+}
+
+fn merge(base: &mut Value, overrides: Value) {
+    match (base, overrides) {
+        (Value::Object(base), Value::Object(overrides)) => {
+            for (key, value) in overrides {
+                merge(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, overrides) => *base = overrides,
+    }
 }
 
 pub fn user(root: &Path) -> Value {
@@ -104,6 +118,18 @@ mod tests {
         assert_eq!(ui_language(&root, &json!({})), "en");
         assert_eq!(ui_language(&root, &json!({"ui":{"language":"ru"}})), "ru");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_yaml_and_saved_preferences_keep_new_defaults() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::write(root.join("config.public.yaml"), "ui:\n  language: ru\n  text_scale: 100\ntts:\n  engine: piper\n").unwrap();
+        fs::write(root.join("config.yaml"), "ui:\n  language: en\ntts:\n  engine: files\n").unwrap();
+        save(root, &json!({"onboarded":true,"ui":{"text_scale":125}})).unwrap();
+        assert_eq!(defaults(root), json!({"ui":{"language":"en","text_scale":100},"tts":{"engine":"files"}}));
+        assert_eq!(user(root)["ui"]["text_scale"], 125);
+        assert_eq!(user(root)["onboarded"], true);
     }
 
     #[cfg(windows)]

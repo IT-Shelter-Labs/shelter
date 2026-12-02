@@ -2,7 +2,7 @@
   import { t as uiText } from "../lib/i18n.svelte";
 
   import { onMount, onDestroy } from "svelte";
-  import { enable as enableAutostart } from "@tauri-apps/plugin-autostart";
+  import { enable as enableAutostart, disable as disableAutostart } from "@tauri-apps/plugin-autostart";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { Check, LoaderCircle, CircleAlert, Cpu, MemoryStick, MonitorCog, HardDrive, Volume2, ArrowLeft, ArrowRight } from "@lucide/svelte";
   import TitleBar from "../components/TitleBar.svelte";
@@ -36,6 +36,8 @@
   let micError = $state("");
   let setupError = $state("");
   let autostart = $state(true);
+  let offerUpdates = $state(false);
+  let automaticUpdates = $state(false);
   let preciseRecognition = $state(true);
   let modelMode = $state<"local" | "later">("local");
   let city = $state("");
@@ -62,6 +64,9 @@
 
   onMount(async () => {
     hw = await api.hardware().catch(() => null);
+    const updates = await api.updateStatus().catch(() => null);
+    offerUpdates = !!updates?.supported;
+    automaticUpdates = updates?.automatic ?? false;
     if (get("llm.provider", "ollama") !== "ollama" || Object.keys(get("llm.connections", {}) ?? {}).length) modelMode = "later";
     unlisten = await on<SetupEvent>("setup:event", onSetup);
     city = get("location.city", "auto") === "auto" ? "" : get("location.city");
@@ -225,8 +230,12 @@
 
   async function finish(event: MouseEvent) {
     if (!beginNavigation(event)) return;
+    if (offerUpdates) {
+      try { await api.updateAutomatic(automaticUpdates); }
+      catch (error) { navigating = false; toastError(error); return; }
+    }
     set("location.city", city.trim() || "auto", false);
-    if (autostart) await enableAutostart().catch(() => {});
+    await (autostart ? enableAutostart() : disableAutostart()).catch(() => {});
     set("onboarded", true, false);
     await saveNow();
     // Ядро подхватывает все выбранные в мастере настройки.
@@ -387,6 +396,9 @@
           <div class="card">
             <label class="field"><span>{uiText("Ваш город — для погоды и утренней сводки")}</span><input type="text" placeholder={uiText("Например, Москва")} bind:value={city} /></label>
             <div class="row"><div class="label"><b>{uiText("Запускать вместе с Windows")}</b><span>{uiText("Джарвис будет в трее и сразу слушать")}</span></div><Toggle checked={autostart} onchange={(v) => (autostart = v)} /></div>
+            {#if offerUpdates}
+              <div class="row"><div class="label"><b>{uiText("Автообновления")}</b><span>{uiText("Shelter скачивает обновления в фоне и устанавливает их при выходе через меню в трее.")}</span></div><Toggle checked={automaticUpdates} label={uiText("Автообновления")} onchange={(value) => (automaticUpdates = value)} /></div>
+            {/if}
           </div>
           <div class="nav">{@render backButton()}<button class="btn primary lg" disabled={navigationDisabled} onclick={next}>{uiText("Дальше ")}<ArrowRight size={16} /></button></div>
         {:else if step === 6}

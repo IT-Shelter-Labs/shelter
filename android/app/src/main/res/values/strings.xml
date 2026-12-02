@@ -1,0 +1,4 @@
+<resources>
+    <string name="tiktok_voice_name">Shelter TikTok voice controls</string>
+    <string name="tiktok_voice_description">Reads controls in the open TikTok window to carry out voice commands you give in Shelter. Window contents are processed on the phone.</string>
+</resources>

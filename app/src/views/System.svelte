@@ -8,6 +8,7 @@
   import Toggle from "../components/Toggle.svelte";
   import Diagnostics from "../components/Diagnostics.svelte";
   import VoskRecovery from "../components/VoskRecovery.svelte";
+  import Updates from "../components/Updates.svelte";
   import { app, set, saveNow, toast, toastError } from "../lib/store.svelte";
   import { api, on, type SetupEvent } from "../lib/api";
 
@@ -80,6 +81,7 @@
 <p class="lead">{uiText("Запуск, состояние модулей, компоненты и обслуживание.")}</p>
 
 <Diagnostics />
+<Updates />
 
 <div class="card">
   <div class="caps">{uiText("Запуск")}</div>

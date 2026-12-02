@@ -1,77 +1,61 @@
 package ru.jarvis.assistant
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.view.Gravity
 import android.view.View
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/** A static portrait with a short transition on phase changes. No render loop. */
-internal class CompanionStage(context: Context, surface: Int, private val ink: Int, private val accent: Int) :
+internal class CompanionStage(context: Context, surface: Int, private val ink: Int, private val accent: Int, compact: Boolean = false) :
     LinearLayout(context) {
-    private val portrait = ImageView(context).apply {
-        scaleType = ImageView.ScaleType.CENTER_CROP
-        setImageResource(R.drawable.pippa_portrait)
-        background = GradientDrawable().apply {
-            setColor(Color.rgb(38, 64, 59))
-            cornerRadius = dp(18).toFloat()
-        }
-        clipToOutline = true
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-    }
+    private val avatar = MobileAvatar(context)
+    private val labels = MobileLabels(context)
+    private val viewer = MobileAvatarView(context, avatar, allowTurn = !compact)
     private val phaseLabel = TextView(context).apply {
-        textSize = 14f
+        textSize = if (compact) 12f else 14f
         setTextColor(ink)
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    private var active = false
 
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = GradientDrawable().apply {
-            colors = intArrayOf(Color.argb(26, Color.red(accent), Color.green(accent), Color.blue(accent)), surface)
-            cornerRadius = dp(20).toFloat()
-            setStroke(dp(1), Color.argb(75, Color.red(accent), Color.green(accent), Color.blue(accent)))
+        setPadding(dp(12), dp(10), dp(14), dp(10))
+        background = GradientDrawable(GradientDrawable.Orientation.BL_TR,
+            intArrayOf(Color.argb(58, Color.red(accent), Color.green(accent), Color.blue(accent)), surface)).apply {
+            cornerRadius = dp(22).toFloat()
+            setStroke(dp(1), Color.argb(78, Color.red(accent), Color.green(accent), Color.blue(accent)))
         }
-        addView(portrait, LayoutParams(dp(64), dp(64)))
+        addView(viewer, LayoutParams(dp(if (compact) 72 else 126), dp(if (compact) 92 else 166)))
         addView(LinearLayout(context).apply {
             orientation = VERTICAL
             addView(TextView(context).apply {
-                text = MobileLabels(context).text("Пиппа")
-                textSize = 19f
+                text = labels.text(avatar.name)
+                textSize = if (compact) 16f else 26f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(ink)
             })
-            addView(phaseLabel)
-        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(14) })
+            addView(phaseLabel, LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(if (compact) 8 else 14) })
     }
 
     fun render(message: String, engaged: Boolean) {
         if (phaseLabel.text != message) phaseLabel.text = message
-        if (active == engaged) return
-        active = engaged
-        portrait.animate().cancel()
-        phaseLabel.setTextColor(if (active) accent else ink)
-        val scale = if (active) 1.08f else 1f
-        if (isShown && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
-            portrait.animate().scaleX(scale).scaleY(scale).setDuration(180).start()
-        } else {
-            portrait.scaleX = scale
-            portrait.scaleY = scale
+        phaseLabel.setTextColor(if (engaged) accent else ink)
+        val phase = when (message) {
+            labels.text("Слушаю") -> "listening"
+            labels.text("Готовлю ответ") -> "thinking"
+            labels.text("Отвечаю") -> "speaking"
+            else -> "idle"
         }
+        viewer.render(phase)
     }
 
-    override fun onDetachedFromWindow() {
-        portrait.animate().cancel()
-        super.onDetachedFromWindow()
+    fun walking(moving: Boolean) {
+        viewer.render(if (moving) "walking" else "idle")
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()

@@ -7,8 +7,10 @@ mod routes;
 mod appearance;
 mod hardware;
 mod hotkey;
+mod profile;
 mod settings;
 mod setup;
+mod updates;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +23,51 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State, WindowEvent};
 use crate::core::{After, Core, CoreState};
 
 type CoreRef<'a> = State<'a, Arc<Core>>;
+type UpdateRef<'a> = State<'a, Arc<updates::Updates>>;
+
+#[tauri::command]
+fn update_status(update: UpdateRef<'_>) -> updates::Status { update.status() }
+
+#[tauri::command]
+async fn update_check(app: AppHandle, update: UpdateRef<'_>) -> Result<updates::Status, String> {
+    let update = update.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || update.check(&app, false)).await
+        .map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn update_download(app: AppHandle, update: UpdateRef<'_>) -> Result<updates::Status, String> {
+    let update = update.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || update.download(&app)).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn update_automatic(app: AppHandle, update: UpdateRef<'_>, enabled: bool) -> Result<updates::Status, String> {
+    let status = update.set_automatic(&app, enabled).map_err(|error| error.to_string())?;
+    if enabled {
+        let update = update.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || { let _ = update.check(&app, true); });
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn update_install(app: AppHandle, update: UpdateRef<'_>, core: CoreRef<'_>) -> Result<(), String> {
+    let update = update.inner().clone();
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || update.install(&app, &core, false)).await
+        .map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+        .and_then(|installed| if installed { Ok(()) } else { Err("Сначала скачайте обновление".into()) })
+}
+
+#[tauri::command]
+async fn profile_reset(app: AppHandle, core: CoreRef<'_>, update: UpdateRef<'_>) -> Result<(), String> {
+    if !update.status().supported() { return Err("Сброс доступен в установленном Shelter".into()); }
+    let _guard = setup::reserve().ok_or("Дождитесь установки компонентов Shelter")?;
+    std::fs::write(core.root.join(profile::RESET_REQUEST), "").map_err(|error| error.to_string())?;
+    core.shutdown();
+    app.restart()
+}
 
 #[tauri::command]
 fn app_info(core: CoreRef) -> Value {
@@ -192,13 +239,28 @@ fn setup_install(app: AppHandle, core: CoreRef, components: Vec<String>, vosk_ar
 fn open_in_system(core: CoreRef, what: String) -> Result<(), String> {
     let path = match what.as_str() {
         "logs" => core.root.join("logs").join("jarvis.log"),
+        "voice-log" => {
+            let directory = core.root.join("logs");
+            let voice = directory.join("tts_server.log");
+            if voice.is_file() { voice } else { directory }
+        }
         "folder" => core.root.clone(),
         "downloads" => {
             let downloads = core.root.join("models").join("_download");
             std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
             downloads
         }
-        "config" => core.root.join("config.yaml"),
+        "config" => {
+            let path = core.root.join("config.yaml");
+            if !path.exists() {
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                    .map_err(|error| error.to_string())?;
+                use std::io::Write;
+                file.write_all(b"# Shelter. Custom settings. Default values: config.public.yaml\n{}\n")
+                    .map_err(|error| error.to_string())?;
+            }
+            path
+        }
         _ => return Err("неизвестно, что открыть".into()),
     };
     tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
@@ -264,8 +326,19 @@ fn build_tray(app: &tauri::App, core: Arc<Core>) -> tauri::Result<()> {
             }
             "restart" => core.stop(After::Restart),
             "quit" => {
-                core.shutdown();
-                app.exit(0);
+                let app = app.clone();
+                let core = core.clone();
+                std::thread::spawn(move || {
+                    let update = app.state::<Arc<updates::Updates>>();
+                    match update.install(&app, &core, true) {
+                        Ok(true) => {}
+                        Ok(false) => app.exit(0),
+                        Err(error) => {
+                            let _ = app.emit("updates:error", error.to_string());
+                            show_main(&app);
+                        }
+                    }
+                });
             }
             _ => {}
         })
@@ -288,7 +361,9 @@ fn build_tray(app: &tauri::App, core: Arc<Core>) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    if updates::helper() { return; }
     let core = Core::new(core::find_root());
+    let update = Arc::new(updates::Updates::new(&core.root));
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|a| a == "--context") { show_context(app); }
@@ -301,7 +376,24 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(core.clone())
+        .manage(update.clone())
         .setup(move |app| {
+            if update.status().supported() {
+                if let Err(error) = profile::apply_requested_reset(&core.root) {
+                    eprintln!("[profile] {error}");
+                }
+                let update = update.clone();
+                let handle = app.handle().clone();
+                let root = core.root.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(15));
+                    updates::clean_finished_stage(&root);
+                    loop {
+                        let _ = update.check(&handle, true);
+                        std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+                    }
+                });
+            }
             build_tray(app, core.clone())?;
             #[cfg(windows)]
             context_shortcut(app.handle().clone());
@@ -359,6 +451,12 @@ pub fn run() {
             core_post,
             settings_get,
             settings_save,
+            profile_reset,
+            update_status,
+            update_check,
+            update_download,
+            update_automatic,
+            update_install,
             appearance::window_material,
             set_hotkey,
             hardware_info,

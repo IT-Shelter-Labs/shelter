@@ -28,7 +28,7 @@ PUBLIC_MODELS = {
     "tsukuyomi": "cd81161a86671cef6ede99b05498ea6e689a995f987a1bfb0c8ae45acecec5a9",
     "vain": "cc5ff9f75cee98a9f802f7fdff4da9110a07161aad193949245bc5a2864c643a",
 }
-EXT = {".py",".rs",".toml",".lock",".json",".svelte",".ts",".css",".html",".mjs",".cjs",".sh",".yml",".yaml",".md",".nsh",".xml",".kt",".kts",".properties",".jar",".java",".sc",".bat",".ico",".png",".vrma",".svg",".lua",".mod"}
+EXT = {".py",".rs",".toml",".lock",".json",".svelte",".ts",".css",".html",".mjs",".cjs",".sh",".yml",".yaml",".md",".nsh",".xml",".kt",".kts",".properties",".jar",".java",".sc",".bat",".ico",".rc",".png",".vrma",".svg",".lua",".mod"}
 
 def selected(root=ROOT):
     for path in root.iterdir():

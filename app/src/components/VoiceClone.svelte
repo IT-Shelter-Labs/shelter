@@ -4,8 +4,9 @@
   import { onMount, onDestroy } from "svelte";
   import { open as openFile } from "../lib/fileDialogs";
   import { Download, Mic, FolderOpen, Volume2, LoaderCircle, Check, ShieldAlert } from "@lucide/svelte";
-  import { app, get, set, saveNow, toast, toastError, refreshStatus } from "../lib/store.svelte";
+  import { app, get, set, saveNow, toast, toastError, navigate } from "../lib/store.svelte";
   import { api, on, type SetupEvent } from "../lib/api";
+  import { previewClone } from "../lib/voicePreview";
 
   // Фирменный голос: установка (~5 ГБ) -> образец голоса -> прослушать.
   let { compact = false }: { compact?: boolean } = $props();
@@ -16,11 +17,19 @@
   let recording = $state(0); // секунд до конца записи
   let importing = $state(false);
   let applying = $state(false);
+  let phase = $state("");
+  let previewError = $state("");
   let unlisten: (() => void) | undefined;
 
   const PHRASE = "Добрый вечер. Все системы работают в штатном режиме, погода сегодня отличная, а задачи на день уже готовы. Чем могу быть полезен?";
   const sample = $derived(get<string>("tts.clone.reference", ""));
   const sampleText = $derived(get<string>("tts.clone.reference_text", ""));
+  const characterSample = $derived(!!app.status?.persona?.id && app.status.persona.id !== "jarvis");
+  const cloneSelected = $derived(get("tts.engine") === "clone");
+  const phaseText: Record<string, string> = {
+    checking: "Проверяю голос…", repairing: "Восстанавливаю компонент голоса…",
+    downloading: "Скачиваю модель голоса…", loading: "Загружаю голос…",
+  };
 
   onMount(async () => {
     installed = !!(await api.setupCheck().catch(() => ({}) as any)).clone?.ok;
@@ -34,7 +43,6 @@
         installing = false;
         api.setupCheck().then((c: any) => (installed = !!c.clone?.ok));
         if (e.ok) {
-          set("tts.engine", "clone");
           toast("Фирменный голос установлен", "success");
         }
       }
@@ -54,9 +62,8 @@
   }
 
   async function useSample(r: { path: string; text: string; seconds: number }) {
-    set("tts.clone.reference", r.path, false);
-    set("tts.clone.reference_text", r.text, false);
-    set("tts.engine", "clone", false);
+    set("tts.clone.reference", r.path, cloneSelected);
+    set("tts.clone.reference_text", r.text, cloneSelected);
     await saveNow();
     toast(`Образец готов: ${r.seconds} с`, "success");
   }
@@ -87,25 +94,16 @@
     }
   }
 
-  /** Перезапустить ядро с клоном, дождаться загрузки модели голоса и сказать фразу. */
   async function listen() {
     applying = true;
+    phase = "checking";
+    previewError = "";
     try {
-      set("tts.engine", "clone", false);
-      await saveNow();
-      await api.coreRestart();
-      const end = Date.now() + 180000;
-      while (Date.now() < end) {
-        await new Promise((r) => setTimeout(r, 2000));
-        await refreshStatus();
-        if (app.status?.clone_ready) break;
-        if (app.status?.voice_status?.phase === "error") throw "Голос не загрузился — подробности в журнале (Система → Журнал).";
-      }
-      if (!app.status?.clone_ready) throw "Голос не загрузился — подробности в журнале (Система → Журнал).";
-      await api.say("Добрый день, сэр. Все системы в норме. Чем могу помочь?");
-      app.dirty = false;
+      const changed = !cloneSelected;
+      if (changed) set("tts.engine", "clone");
+      await previewClone("Добрый день, сэр. Все системы в норме. Чем могу помочь?", changed, (value) => phase = value);
     } catch (e) {
-      toastError(e);
+      previewError = String(e);
     } finally {
       applying = false;
     }
@@ -124,28 +122,39 @@
       <button class="btn" onclick={install}><Download size={15} />{uiText(" Установить фирменный голос")}</button>
     {/if}
   {:else}
+    {#if characterSample}
+      <p class="dim note">{uiText("Qwen использует образец активного персонажа. Его можно изменить в разделе «Персонаж».")}</p>
+    {/if}
     <div class="row-btns">
-      <button class="btn" disabled={!!recording || importing || !app.status} onclick={record}>
+      {#if characterSample}
+        <button class="btn" onclick={() => navigate("persona")}>{uiText("Открыть персонажей")}</button>
+      {:else}
+      <button class="btn" disabled={!!recording || importing || applying || !app.status} onclick={record}>
         {#if recording}<span class="rec"></span>{uiText(" Читайте… ")}{uiText(recording)}{:else}<Mic size={15} />{uiText(" Записать свой голос")}{/if}
       </button>
-      <button class="btn" disabled={!!recording || importing || !app.status} onclick={pick}>
+      <button class="btn" disabled={!!recording || importing || applying || !app.status} onclick={pick}>
         {#if importing}<LoaderCircle class="spin" size={15} />{:else}<FolderOpen size={15} />{/if}{uiText(" Выбрать запись\n      ")}</button>
-      <button class="btn primary" disabled={(!sample && !app.status?.persona_sample) || applying || !app.core?.running} onclick={listen}>
-        {#if applying}<LoaderCircle class="spin" size={15} />{uiText(" Загружаю голос…")}{:else}<Volume2 size={15} />{uiText(" Прослушать")}{/if}
+      {/if}
+      <button class="btn primary" disabled={((characterSample || !sample) && !app.status?.persona_sample && !get("tts.clone.speaker")) || applying || !!recording || importing || !app.core?.running} onclick={listen}>
+        {#if applying}<LoaderCircle class="spin" size={15} />{uiText(phaseText[phase] ?? phaseText.checking)}{:else}<Volume2 size={15} />{uiText(cloneSelected ? "Прослушать Qwen" : "Включить Qwen и прослушать")}{/if}
       </button>
     </div>
     {#if recording}
       <div class="phrase">«{uiText(PHRASE)}»</div>
     {/if}
-    {#if sample}
+    {#if sample && !characterSample}
       <label class="field">
         <span><Check size={13} />{uiText(" Образец: ")}{uiText(sample)}{uiText(". Текст образца (поправьте, если распознан с ошибкой):")}</span>
         <textarea rows="2" value={sampleText} onchange={(e) => set("tts.clone.reference_text", (e.target as HTMLTextAreaElement).value.trim())}></textarea>
       </label>
     {:else if app.status?.persona_sample}
       <p class="dim note">{uiText("У активного персонажа есть готовый образец голоса.")}</p>
-    {:else}
+    {:else if !characterSample}
       <p class="dim note">{uiText("Запишите 10 секунд своей речи или выберите запись 5–15 секунд чистого голоса без музыки.")}</p>
+    {/if}
+    {#if previewError}
+      <p class="note" role="alert">{uiText(previewError)}</p>
+      <div><button class="btn sm" onclick={() => api.open("voice-log").catch(toastError)}>{uiText("Открыть журнал голоса")}</button></div>
     {/if}
     <p class="rights"><ShieldAlert size={13} />{uiText(" Используйте только свой голос или голос, на который у вас есть разрешение.")}</p>
   {/if}

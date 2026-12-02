@@ -1,0 +1,4 @@
+<resources>
+    <string name="tiktok_voice_name">Shelter · голос в TikTok</string>
+    <string name="tiktok_voice_description">Читает кнопки открытого окна TikTok для выполнения голосовых команд Shelter. Содержимое окна обрабатывается на телефоне.</string>
+</resources>

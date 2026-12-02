@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
@@ -13,8 +14,10 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -22,6 +25,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import org.json.JSONArray
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -33,7 +37,11 @@ class WakeService : Service() {
         private const val NOTIFICATION = 21
         private const val STOP = "ru.jarvis.assistant.STOP_WAKE"
         const val SHOW_COMPANION = "ru.jarvis.assistant.SHOW_COMPANION"
+        const val CONTINUOUS = "ru.jarvis.assistant.CONTINUOUS"
         const val WAITING = "Жду «Слушай, помощник»"
+        const val WAITING_EN = "Жду «Jarvis»"
+        const val HANDS_FREE = "Непрерывное управление включено"
+        private const val STOP_GRAMMAR = """["стоп","останови управление","выключи непрерывное управление","[unk]"]"""
         private val mutableStatus = MutableStateFlow("")
         val status = mutableStatus.asStateFlow()
     }
@@ -41,13 +49,17 @@ class WakeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val chat by lazy { MobileChat(applicationContext) }
     private val db by lazy { History(applicationContext) }
-    private val commands by lazy { MobileCommands(applicationContext, db) }
+    private val commands by lazy { MobileCommands(db) }
     private val labels by lazy { MobileLabels(applicationContext) }
+    private val devices by lazy { DeviceActions(this, ::openFromBackground) }
     private val overlay by lazy { CompanionOverlay(this) }
-    private val noticePortrait by lazy { android.graphics.BitmapFactory.decodeResource(resources, R.drawable.pippa_portrait) }
     private val pc = Transport()
     private val sound = PcAudio()
     private var listening: Job? = null
+    @Volatile private var startContinuous = false
+    @Volatile private var ordinaryWake = false
+    private val handsFree = MutableStateFlow(false)
+    private var deferredLaunch = false
     @Volatile private var record: AudioRecord? = null
     private var tts: TextToSpeech? = null
     private val ttsReady = CompletableDeferred<Boolean>()
@@ -57,12 +69,13 @@ class WakeService : Service() {
     override fun onCreate() {
         super.onCreate()
         scope.launch {
-            status.combine(CompanionOverlay.activityVisible) { message, _ -> message }.collect { message ->
+            combine(status, CompanionOverlay.activityVisible, handsFree) { message, _, active -> message to active }.collect { (message, active) ->
                 overlay.update(when (message) {
                     "Скажите просьбу" -> "Слушаю"
                     "Обрабатываю просьбу…" -> "Готовлю ответ"
                     "Озвучиваю ответ…" -> "Отвечаю"
-                    else -> null
+                    HANDS_FREE -> "Управляю приложениями"
+                    else -> if (active) "Управляю приложениями" else null
                 })
             }
         }
@@ -73,8 +86,11 @@ class WakeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == CONTINUOUS) startContinuous = true else ordinaryWake = true
         if (listening?.isActive == true) return START_NOT_STICKY
-        val modelPath = ModelDownloads(this).wake
+        val models = ModelDownloads(this)
+        val language = models.wakeLanguage
+        val modelPath = models.wakeModel(language)
         if (!modelPath.isDirectory) { stopSelf(); return START_NOT_STICKY }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, labels.text("Фоновый микрофон"), NotificationManager.IMPORTANCE_LOW),
@@ -88,12 +104,12 @@ class WakeService : Service() {
             return START_NOT_STICKY
         }
         mutableStatus.value = "Готовлю фоновое распознавание…"
-        if (chat.speak && chat.mode != "pc") {
+        if (chat.speak) {
             tts = TextToSpeech(this) { result -> ttsReady.complete(result == TextToSpeech.SUCCESS) }
         }
         listening = scope.launch {
             try {
-                withTimeoutOrNull(30 * 60 * 1000L) { capture(modelPath.absolutePath) }
+                withTimeoutOrNull(30 * 60 * 1000L) { capture(modelPath.absolutePath, language) }
             } catch (_: CancellationException) {
                 throw CancellationException()
             } catch (_: Exception) {
@@ -112,7 +128,6 @@ class WakeService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(getString(R.string.app_name) + " · " + labels.text("Микрофон").lowercase())
             .setContentText(labels.text(message))
-            .setLargeIcon(noticePortrait)
             .setStyle(Notification.BigTextStyle().bigText(labels.text(message)))
             .setContentIntent(open)
             .setOngoing(true)
@@ -127,39 +142,82 @@ class WakeService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun capture(modelPath: String) = withContext(Dispatchers.IO) {
+    private suspend fun capture(modelPath: String, language: WakeLanguage) = withContext(Dispatchers.IO) {
         val sampleRate = 16000
+        val russian = language == WakeLanguage.Russian
+        val waiting = if (russian) WAITING else WAITING_EN
+        val callGrammar = JSONArray(language.callPhrases + "[unk]").toString()
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val power = getSystemService(PowerManager::class.java)
         val minimum = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         require(minimum > 0)
         Model(modelPath).use { model ->
-            Recognizer(model, sampleRate.toFloat(), """["слушай помощник","джарвис","[unk]"]""").use { wake ->
+            Recognizer(model, sampleRate.toFloat(), callGrammar).use { wake ->
                 Recognizer(model, sampleRate.toFloat()).use { speech ->
                     val microphone = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(4800, minimum))
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(sampleRate * 2, minimum))
+                    val echo = runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(microphone.audioSessionId) else null }.getOrNull()
+                    runCatching { echo?.enabled = true }
                     record = microphone
                     try {
                         check(microphone.state == AudioRecord.STATE_INITIALIZED)
                         ensureActive()
                         microphone.startRecording()
                         check(microphone.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-                        report(WAITING)
+                        report(waiting)
                         val samples = ShortArray(1600)
                         var deadline = 0L
+                        var continuousUntil = 0L
+                        var continuousEnd = 0L
+                        var nextLockCheck = 0L
+                        var stopCandidate = false
+                        fun beginContinuous(now: Long) {
+                            val changingGrammar = continuousUntil == 0L
+                            continuousUntil = now + 120_000L
+                            continuousEnd = now + 600_000L
+                            deadline = 0
+                            handsFree.value = true
+                            stopCandidate = false
+                            speech.reset()
+                            wake.reset()
+                            if (changingGrammar && russian) wake.setGrammar(STOP_GRAMMAR)
+                            report(HANDS_FREE)
+                        }
                         while (isActive) {
                             val now = SystemClock.elapsedRealtime()
+                            if (startContinuous) {
+                                startContinuous = false
+                                beginContinuous(now)
+                            }
+                            val locked = continuousUntil != 0L && now >= nextLockCheck &&
+                                (!power.isInteractive || keyguard.isKeyguardLocked)
+                            if (now >= nextLockCheck) nextLockCheck = now + 1000L
+                            if (continuousUntil != 0L && (now >= minOf(continuousUntil, continuousEnd) || locked)) {
+                                continuousUntil = 0L
+                                handsFree.value = false
+                                if (!ordinaryWake) return@withContext
+                                wake.reset()
+                                if (russian) wake.setGrammar(callGrammar)
+                                speech.reset()
+                                report(waiting)
+                            }
                             if (deadline != 0L && now >= deadline) {
                                 deadline = 0L
                                 speech.reset()
                                 wake.reset()
-                                report(WAITING)
+                                report(waiting)
                             }
                             val count = microphone.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
                             check(count >= 0)
                             if (count < 1) { delay(25); continue }
-                            if (deadline == 0L) {
+                            if (russian && continuousUntil != 0L && wake.acceptWaveForm(samples, count)) {
+                                stopCandidate = DeviceCommandParser.parse(JSONObject(wake.result).optString("text")) ==
+                                    DeviceCommand.StopHandsFree
+                            }
+                            if (deadline == 0L && continuousUntil == 0L) {
                                 if (wake.acceptWaveForm(samples, count)) {
                                     val word = JSONObject(wake.result).optString("text")
-                                    if (word == "слушай помощник" || word == "джарвис") {
+                                    if (word in language.callPhrases) {
                                         deadline = now + 8000
                                         speech.reset()
                                         report("Скажите просьбу")
@@ -171,16 +229,62 @@ class WakeService : Service() {
                                 }
                             } else if (speech.acceptWaveForm(samples, count)) {
                                 val question = JSONObject(speech.result).optString("text").trim().take(500)
+                                // The restricted decoder can hear "стоп" inside unrelated phrases.
+                                // Confirm only the isolated near-match from the full utterance.
+                                if (continuousUntil != 0L && stopCandidate && question.equals("топ", ignoreCase = true)) {
+                                    return@withContext
+                                }
+                                if (continuousUntil != 0L) {
+                                    stopCandidate = false
+                                    wake.reset()
+                                }
                                 if (question.isNotEmpty()) {
-                                    microphone.stop()
-                                    try { answer(question) }
+                                    val device = DeviceCommandParser.parse(question, TikTokVoiceService.foreground())
+                                    if (device == DeviceCommand.EnableHandsFree) {
+                                        beginContinuous(now)
+                                        continue
+                                    }
+                                    if (device == DeviceCommand.StopHandsFree) {
+                                        if (continuousUntil != 0L) return@withContext
+                                        deadline = 0
+                                        wake.reset()
+                                        report(waiting)
+                                        continue
+                                    }
+                                    if (continuousUntil != 0L && device == null) continue
+                                    if (continuousUntil != 0L) continuousUntil = now + 120_000L
+                                    var paused = false
+                                    try {
+                                        if (device != null) {
+                                            val reply = if (keyguard.isDeviceLocked) {
+                                                "Разблокируйте телефон и повторите команду."
+                                            } else {
+                                                deferredLaunch = false
+                                                val result = devices.perform(device)
+                                                if (deferredLaunch) "Нажмите на уведомление Shelter, чтобы продолжить." else result
+                                            }
+                                            if (reply.isNotBlank()) {
+                                                microphone.stop()
+                                                paused = true
+                                                val translated = labels.text(reply)
+                                                report(reply)
+                                                if (chat.speak) readReply(translated) else delay(1400)
+                                            }
+                                        } else {
+                                            microphone.stop()
+                                            paused = true
+                                            answer(question)
+                                        }
+                                    }
                                     finally {
                                         ensureActive()
                                         deadline = 0L
-                                        wake.reset()
-                                        speech.reset()
-                                        microphone.startRecording()
-                                        report(WAITING)
+                                        if (paused) {
+                                            wake.reset()
+                                            speech.reset()
+                                            microphone.startRecording()
+                                        }
+                                        report(if (continuousUntil != 0L) HANDS_FREE else waiting)
                                     }
                                 }
                             }
@@ -188,11 +292,29 @@ class WakeService : Service() {
                     } finally {
                         record = null
                         runCatching { microphone.stop() }
+                        echo?.release()
                         microphone.release()
                     }
                 }
             }
         }
+    }
+
+    private fun openFromBackground(intent: Intent, title: String): Boolean {
+        if (CompanionOverlay.activityVisible.value) {
+            return runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = "shelter_phone_actions"
+        manager.createNotificationChannel(NotificationChannel(channel, labels.text("Действия на телефоне"), NotificationManager.IMPORTANCE_DEFAULT))
+        if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) return false
+        val pending = PendingIntent.getActivity(this, 24, intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT)
+        manager.notify(24, Notification.Builder(this, channel).setSmallIcon(android.R.drawable.ic_menu_directions)
+            .setContentTitle(labels.text(title)).setContentText(labels.text("Нажмите, чтобы открыть."))
+            .setContentIntent(pending).setAutoCancel(true).setTimeoutAfter(30_000).build())
+        deferredLaunch = true
+        return true
     }
 
     private suspend fun answer(question: String) {
@@ -258,6 +380,7 @@ class WakeService : Service() {
         sound.close()
         runCatching { record?.stop() }
         tts?.shutdown()
+        getSystemService(NotificationManager::class.java).cancel(24)
         stopForeground(STOP_FOREGROUND_REMOVE)
         mutableStatus.value = ""
         CoroutineScope(Dispatchers.IO).launch {
