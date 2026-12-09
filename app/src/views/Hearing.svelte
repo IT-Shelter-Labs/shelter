@@ -16,6 +16,7 @@
   import { app, get, set, toast, toastError } from "../lib/store.svelte";
   import { api, on, type AudioDevice, type SetupEvent } from "../lib/api";
   import { appliedVoiceStatus, previewClone } from "../lib/voicePreview";
+  import { piperVoices, sileroVoices } from "../lib/voiceLabels";
 
   let devices = $state<AudioDevice[]>([]);
   let installed = $state<Record<string, any>>({});
@@ -61,12 +62,6 @@
   });
   onDestroy(()=>unlisten?.());
 
-  const piperVoices = [
-    { value: "ruslan", label: "Руслан" },
-    { value: "dmitri", label: "Дмитрий" },
-    { value: "denis", label: "Денис" },
-    { value: "irina", label: "Ирина" },
-  ];
   const words = $derived((get<string[]>("wake.words", ["джарвис"]) ?? []).join(", "));
 
   async function speakers(on: boolean) {
@@ -92,11 +87,9 @@
   async function testVoice() {
     testingVoice = true;
     try {
-      if (get("tts.engine") === "clone") await previewClone(testPhrase, false, () => {});
-      else {
-        await appliedVoiceStatus();
-        await api.say(testPhrase);
-      }
+      const status = await appliedVoiceStatus();
+      if (status.voice === "clone") await previewClone(testPhrase, false, () => {});
+      else await api.say(testPhrase);
     } catch (e) {
       toastError(e);
     } finally {
@@ -166,13 +159,16 @@
     <Range value={get("wake.follow_up", 12)} min={4} max={40} format={(v) => v + " с"} onchange={(v) => set("wake.follow_up", v)} />
   </Setting>
   <Setting title={uiText("Закрывать HUD после действия")} hint={uiText("Выключено — Джарвис остаётся в разговоре до паузы и принимает следующую просьбу. Команды явного завершения разговора работают всегда.")}><Toggle checked={get("wake.close_after_action",false)} onchange={v=>set("wake.close_after_action",v)}/></Setting>
-  <Setting title={uiText("Кнопка «говорить»")} hint={uiText("Нажатие — как сказать «Джарвис»: удобно в шумной игре. Например Ctrl+Alt+J или F9; пусто — выключено")}>
+  <Setting title={uiText("Кнопка «говорить»")} hint={uiText("Например Ctrl+Alt+J или F9. Пустое поле отключает горячую клавишу.")}>
     <input type="text" style="width:160px" value={get("wake.hotkey", "Ctrl+Alt+J")}
            onchange={async (e) => {
              const combo = (e.target as HTMLInputElement).value.trim();
              try { await api.setHotkey(combo); set("wake.hotkey", combo, false); toast(combo ? `Кнопка «говорить»: ${combo}` : "Кнопка «говорить» выключена", "success"); }
              catch (error) { toastError(error); }
            }} />
+  </Setting>
+  <Setting title={uiText("Одна команда по кнопке")} hint={uiText("После одной реплики Джарвис перестаёт ждать команды. Для следующей команды или ответа «да» нажмите ещё раз или позовите по имени.")}>
+    <Toggle checked={get("wake.hotkey_once", true)} onchange={(v) => set("wake.hotkey_once", v)} />
   </Setting>
   <Setting title={uiText("Сигнал на обращение")} hint={uiText("Короткий звук сразу, как Джарвис услышал имя")}>
     <Toggle checked={get("wake.earcon", true)} onchange={(v) => set("wake.earcon", v)} />
@@ -191,7 +187,7 @@
     <VoiceClone compact />
   </Setting>
   <Setting title={uiText("Движок озвучки")} hint={uiText("Piper — минимум нагрузки. Silero V5 — русский голос на процессоре. Qwen — голос по образцу, требующий больше ресурсов.")}>
-      <select value={get("tts.engine", "piper")} onchange={e=>set("tts.engine",e.currentTarget.value)}><option value="piper">{uiText("Piper · лёгкий")}</option><option value="silero">{uiText("Silero V5 · русский")}</option><option value="clone">{uiText("Голос персонажа · Qwen")}</option><option value="cloud">{uiText("Облачная озвучка")}</option><option value="files">{uiText("Свои записи + запасной голос")}</option>{#if get("tts.engine") === "plugin"}<option value="plugin">{uiText("Голос из дополнения")}</option>{/if}</select>
+      <select value={get("tts.engine", "auto")} onchange={e=>set("tts.engine",e.currentTarget.value)}><option value="auto">{uiText("Авто · фирменный голос, если установлен")}</option><option value="piper">{uiText("Piper · лёгкий")}</option><option value="silero">{uiText("Silero V5 · русский")}</option><option value="clone">{uiText("Голос персонажа · Qwen")}</option><option value="cloud">{uiText("Облачная озвучка")}</option><option value="files">{uiText("Свои записи + запасной голос")}</option>{#if get("tts.engine") === "plugin"}<option value="plugin">{uiText("Голос из дополнения")}</option>{/if}</select>
   </Setting>
   <SpeechExtensions kind="tts" />
   {#if get("tts.engine") === "files"}
@@ -205,7 +201,7 @@
     <Setting title="Silero V5.6" hint={uiText(installed.silero?.ok ? "Установлен локально; автоматические ударения и буква ё" : "Дополнительный голос и PyTorch CPU устанавливаются только по этой кнопке. Лицензия модели CC BY-NC.")}>
       {#if !installed.silero?.ok}<button class="btn" disabled={installing} onclick={()=>{installing=true;installText="Подготавливаю…";api.setupInstall(["silero"]).catch(e=>{installing=false;toastError(e);});}}>{uiText(installing ? installText : "Установить русский голос")}</button>{:else}<span class="chip ok">{uiText("Готов")}</span>{/if}
     </Setting>
-    <Setting title={uiText("Голос Silero")} hint={uiText("Можно сравнить одинаковые фразы разными голосами после применения настроек.")}><select value={get("tts.speaker","aidar")} onchange={e=>set("tts.speaker",e.currentTarget.value)}>{#each ["aidar","baya","kseniya","xenia","eugene"] as speaker}<option value={speaker}>{uiText(speaker)}</option>{/each}</select></Setting>
+    <Setting title={uiText("Голос Silero")} hint={uiText("Можно сравнить одинаковые фразы разными голосами после применения настроек.")}><select value={get("tts.speaker","aidar")} onchange={e=>set("tts.speaker",e.currentTarget.value)}>{#each sileroVoices as { value, label } (value)}<option {value}>{uiText(label)}</option>{/each}</select></Setting>
     <Setting title={uiText("Словарь ударений Silero")} hint={uiText("Одна запись в строке: звонит=звон+ит. Плюс ставится перед ударной гласной. Этот словарь не передаётся Qwen.")} wide>
       <textarea rows="3" placeholder={uiText("звонит=звон+ит")} value={Object.entries(get<Record<string,string>>("tts.stress",{})).map(([a,b])=>`${a}=${b}`).join("\n")} onchange={e=>dictionary(e.currentTarget.value,"tts.stress")}></textarea>
     </Setting>

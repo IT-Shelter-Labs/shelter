@@ -30,7 +30,7 @@ _busy_cache = (0.0, False)
 
 # ---------------------------------------------------------------- занятость
 
-OWN_PROCESSES = {"jarvis.exe", "jarvis-hud.exe"}   # окна Джарвиса (персонаж, HUD)
+OWN_PROCESSES = {"jarvis.exe", "jarvis-hud.exe", "shelter.exe"}
 
 
 def _fullscreen_foreground(process=None):

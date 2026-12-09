@@ -19,7 +19,8 @@ script.on_nth_tick(1, function()
   elseif game.tick == 610 then
     local job = storage.jobs[player.index]
     assert(job.state == "crafting", "The engine must have queued one recipe")
-    stop_command{player_index = player.index}
+    assert(bridge_action(player, "stop").stopped == true, "First stop must report a stopped job")
+    assert(bridge_action(player, "stop").stopped == false, "Second stop must not claim to stop a job again")
     storage.after_stop = job.done
   elseif game.tick == 850 then
     local job = storage.jobs[player.index]

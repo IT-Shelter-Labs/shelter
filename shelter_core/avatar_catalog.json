@@ -1,0 +1,38 @@
+{
+  "base": "https://github.com/IT-Shelter-Labs/shelter/releases/download/avatar-catalog-v1/",
+  "models": [
+    {
+      "id": "miyabi",
+      "name": "Мияби",
+      "asset": "miyabi.vrm",
+      "local": "Miyabi T-T.vrm",
+      "bytes": 9986316,
+      "sha256": "8ff2bacddf444dde1fffabeea341a9e5e2d3e105b40841344185617cd74985bb",
+      "author": "T-T",
+      "source": "https://hub.vroid.com/en/characters/2290188842978768653/models/7623748199246478922",
+      "fps": 20
+    },
+    {
+      "id": "mita",
+      "name": "Мита",
+      "asset": "mita.vrm",
+      "local": "Mita.vrm",
+      "bytes": 4390520,
+      "sha256": "eaceb56b99b292399e58bc77ae6681c33d79ca36c5221b0acc59557b38ea00f5",
+      "author": "Kysaka / Niko",
+      "source": "https://hub.vroid.com/en/characters/8349801067495771136/models/8497934772470047406",
+      "fps": 30
+    },
+    {
+      "id": "ryuko",
+      "name": "Рюко Матой",
+      "asset": "ryuko.vrm",
+      "local": "Ryuko.vrm",
+      "bytes": 6592372,
+      "sha256": "e8d95fd13b38fbb89006fb0a27055eb2582b61a126b6ce3b93681e8d718279df",
+      "author": "Kazuma / Studio TRIGGER",
+      "source": "https://hub.vroid.com/en/characters/7651444199835567302/models/3605586857199385911",
+      "fps": 30
+    }
+  ]
+}

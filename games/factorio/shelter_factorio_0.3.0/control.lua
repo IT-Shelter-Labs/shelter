@@ -85,10 +85,10 @@ commands.add_command("shelter-craft", "Queue a hand-crafting job: /shelter-craft
 
 local function stop_job(player)
   local job = storage.jobs and storage.jobs[player.index]
-  if running(job) then
-    finish(player, job, "stopped")
-    if storage.exporting and storage.exporting[player.index] then write_snapshot(player) end
-  end
+  if not running(job) then return false end
+  finish(player, job, "stopped")
+  if storage.exporting and storage.exporting[player.index] then write_snapshot(player) end
+  return true
 end
 local function stop_command(command)
   local player = command.player_index and game.get_player(command.player_index)
@@ -161,6 +161,7 @@ local function machine_recipe(player, id, x, y)
 end
 
 local function bridge_action(player, op, id, count)
+  local stopped
   if op == "plan" then
     local recipe = check_recipe(player, id, count)
     if not recipe then return {error = "recipe"} end
@@ -192,12 +193,13 @@ local function bridge_action(player, op, id, count)
     local error_code = start_job(player, id, count)
     if error_code then return {error = error_code} end
   elseif op == "stop" then
-    stop_job(player)
+    stopped = stop_job(player)
   elseif op ~= "status" then
     return {error = "operation"}
   end
   local state = player_state(player)
   state.ok = true
+  state.stopped = stopped
   -- Keep the RCON reply bounded. Full export is still available in the local file.
   table.sort(state.inventory, function(a, b) return a.count > b.count end)
   for index = #state.inventory, 13, -1 do state.inventory[index] = nil end

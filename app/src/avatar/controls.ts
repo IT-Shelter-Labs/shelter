@@ -28,7 +28,8 @@ export class Controls {
     this.input.onkeydown = e => { if (e.key === 'Enter' && this.input.value.trim()) { void commands.post('/api/ask', { text: this.input.value.trim() }).catch(e => this.notice(String(e), false)); this.input.value = ''; this.close(); } };
     this.root.append(this.input);
     button('Остановить речь и движения', () => { commands.motion('stop'); commands.seat('stand'); return commands.post('/api/assistant', {op:'task.stop'}); });
-    for (const [id, name] of [['wave','Помахать'],['nod','Кивнуть'],['bow','Поклониться'],['dance','Танцевать']]) button(name, () => commands.motion(id));
+    for (const [id, name] of [['wave','Помахать'],['nod','Кивнуть'],['bow','Поклониться'],
+      ['heart','Показать сердечко'],['dance','Танцевать']]) button(name, () => commands.motion(id));
     for (const value of [.5, 1, 1.5, 2]) button(`Размер ${value * 100}%`, () => commands.post('/api/avatar/resize', { scale: value }));
     button('Сесть на окно', () => commands.seat('window'));
     button('Сесть у панели задач', () => commands.seat('taskbar'));

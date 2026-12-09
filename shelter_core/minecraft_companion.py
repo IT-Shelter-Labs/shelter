@@ -44,6 +44,7 @@ ERRORS = {
     "stopped": "Остановился.", "timeout": "Время действия истекло. Я остановился.",
     "respawn": "Действие остановлено после гибели или возрождения.",
     "count": "Укажите количество от 1 до 16 за одну команду.",
+    "transfer_count": "Укажите целое количество предметов в пределах инвентаря.",
     "item": "Назовите точный материал, например дубовые брёвна, землю или доски.",
     "need_logs": "Не удалось подобрать нужные брёвна: из них я делаю доски. Дайте их мне или подойдите к доступному дереву.",
     "craft_unconfirmed": "Сервер не подтвердил нужное количество после крафта. Проверьте мой инвентарь.",
@@ -62,6 +63,7 @@ ERRORS = {
 CHAT_SIGNATURE = "Сервер прислал команду без проверяемой подписи. Используйте голос или разрешите чат своего локального мира в настройках Minecraft."
 ITEM_LABELS = {
     "planks": "доски",
+    "cooked_beef": "стейк",
     "oak_log": "дубовые брёвна", "spruce_log": "еловые брёвна", "birch_log": "берёзовые брёвна",
     "oak_planks": "дубовые доски", "spruce_planks": "еловые доски", "birch_planks": "берёзовые доски",
     "stone": "камень", "cobblestone": "булыжник", "dirt": "земля", "sand": "песок", "coal": "уголь",
@@ -653,7 +655,7 @@ class Companion:
         elif operation == "inventory_action":
             action = intents.model_command(f"{data.get('action')} {data.get('item')} {data.get('count')}")
             if not action or action["op"] not in {"equip", "give"}:
-                raise ValueError("Выберите предмет и количество от 1 до 16.")
+                raise ValueError("Выберите предмет и допустимое количество.")
             if dict(self.snapshot()["info"].get("items", ())).get(action["item"], 0) < action["count"]:
                 raise RuntimeError(ERRORS["not_enough"])
             self.execute({**action, **({"op": "give_stock"} if action["op"] == "give" else {})})

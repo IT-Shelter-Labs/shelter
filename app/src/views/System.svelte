@@ -9,7 +9,8 @@
   import Diagnostics from "../components/Diagnostics.svelte";
   import VoskRecovery from "../components/VoskRecovery.svelte";
   import Updates from "../components/Updates.svelte";
-  import { app, set, saveNow, toast, toastError } from "../lib/store.svelte";
+  import { app, toast, toastError } from "../lib/store.svelte";
+  import { piperLabels } from "../lib/voiceLabels";
   import { api, on, type SetupEvent } from "../lib/api";
 
   let autostart = $state(false);
@@ -26,8 +27,9 @@
     { id: "aec", title: "Подавление эха", hint: "Для колонок, ~15 МБ — включается в «Слухе»" },
     { id: "gigaam", title: "Точный слух GigaAM", hint: "Распознавание команд от Сбера, 170 МБ" },
     { id: "vad", title: "Фильтр шума Silero", hint: "1 МБ" },
-    { id: "piper:ruslan", title: "Руслан · запасной голос Джарвиса", hint: "Голос без видеокарты, 64 МБ" },
-    { id: "piper:irina", title: "Ирина · запасной голос Пиппы", hint: "Голос без видеокарты, 64 МБ" },
+    { id: "jarvis-voice", title: "Фирменный голос Джарвиса", hint: "Дообученный профиль для режима «Голос персонажа»" },
+    { id: "piper:ruslan", title: piperLabels.ruslan, hint: "Голос без видеокарты, 64 МБ" },
+    { id: "piper:irina", title: piperLabels.irina, hint: "Голос без видеокарты, 64 МБ" },
     { id: "ollama", title: "Ollama", hint: "Движок для локальных моделей" },
   ];
 
@@ -39,9 +41,10 @@
     autostart = await isEnabled().catch(() => false);
     await refresh();
     unlisten = await on<SetupEvent>("setup:event", (e) => {
-      if (e.stage === "download" && e.total) progress = `${e.component}: ${Math.round(((e.done ?? 0) / e.total) * 100)}%`;
-      else if (e.stage) progress = `${e.component}: ${e.text ?? e.stage}`;
-      if (e.status === "error") toastError(`${e.component}: ${e.message}`);
+      const component = uiText(components.find((item) => item.id === e.component)?.title ?? e.component ?? "");
+      if (e.stage === "download" && e.total) progress = `${component}: ${Math.round(((e.done ?? 0) / e.total) * 100)}%`;
+      else if (e.stage) progress = `${component}: ${e.text ?? e.stage}`;
+      if (e.status === "error") toastError(`${component}: ${e.message}`);
       if (e.status === "finished") {
         busy = null;
         progress = "";
@@ -70,10 +73,7 @@
     });
   }
 
-  async function rerunWizard() {
-    set("onboarded", false, false);
-    await saveNow();
-  }
+  function rerunWizard() { app.setupWizard = true; }
   const ok = (id: string) => id.startsWith("piper:") ? (check.piper?.voices ?? []).includes(id.slice(6)) : !!check[id]?.ok;
 </script>
 

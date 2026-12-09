@@ -12,12 +12,25 @@ GESTURES = {
     "sit-window": ("сядь на окно", "сядь на край окна", "присядь на окно"),
     "sit-taskbar": ("сядь на панель задач", "присядь у панели задач"),
     "stand": ("встань", "поднимись", "перестань сидеть"),
+    "turn-back": ("повернись ко мне спиной", "повернись спиной", "развернись спиной", "turn your back to me"),
+    "turn-left": ("повернись левым боком", "повернись ко мне левым боком", "turn your left side to me"),
+    "turn-right": ("повернись правым боком", "повернись ко мне правым боком", "повернись боком", "повернись ко мне боком", "turn sideways", "turn your right side to me"),
+    "turn-front": ("повернись ко мне лицом", "повернись лицом", "развернись ко мне", "face me"),
     "wave": ("помаши", "помаши рукой", "помаши мне рукой", "поприветствуй меня"),
     "nod": ("кивни", "кивни мне", "кивни головой"),
     "bow": ("поклонись", "сделай поклон"),
+    "heart": ("покажи сердечко", "сделай сердечко руками", "make a heart"),
+    "openani-heart-cheek": ("покажи сердечко у щеки", "make a heart by your cheek"),
+    "openani-heart-send": ("пошли сердечко", "send a heart"),
+    "openani-wave": ("помаши правой рукой", "wave with your right hand"),
+    "openani-wave-left": ("помаши левой рукой", "wave with your left hand"),
+    "openani-wave-high": ("помаши над головой", "wave above your head"),
+    "openani-wave-both": ("помаши двумя руками", "wave with both hands"),
+    "openani-hem": ("покажи жест у края наряда",),
     "dance": ("танцуй", "потанцуй", "начни танцевать", "танцуй под музыку", "танцуй под бит"),
     "stop": ("хватит танцевать", "перестань танцевать", "останови танец", "останови анимацию", "стоп", "остановись", "хватит", "стоп танец"),
 }
+TURNS = {"turn-front", "turn-back", "turn-left", "turn-right"}
 
 
 def active_stop(text):
@@ -103,16 +116,17 @@ def resize(config, delta=None, *, scale=None, factor=None):
 
 def command(text, persona):
     q = re.sub(r"[.!?,]+$", "", text.lower().strip()).replace("ё", "е")
+    q = re.sub(r"^пожалуйста[, ]+|[, ]+пожалуйста$", "", q).strip()
     if re.search(r"\b(?:не|как|почему|расскажи|объясни)\b", q):
         return None
+    for name, phrases in GESTURES.items():
+        if q in phrases:
+            return {"animation": name, "beat": "под бит" in q or "под музыку" in q}
     # «Помаши мне ручкой, милашка» — да; «когда я скажу пока, ты мне помаши» — это
     # уже инструкция на будущее, её разбирает модель.
     if (len(q.split()) <= 5 and re.search(r"\b(?:помаши|помахай|помахивай)\b", q)
             and not re.search(r"\b(?:и|затем|потом|когда|если|скажу)\b", q)):
         return {"animation": "wave", "beat": False}
-    for name, phrases in GESTURES.items():
-        if q in phrases:
-            return {"animation": name, "beat": "под бит" in q or "под музыку" in q}
     for item in persona.get("animations", []):
         if q in [p.lower().strip().replace("ё", "е") for p in item.get("phrases", [])]:
             return {"animation": item["id"], "beat": False}
@@ -191,6 +205,15 @@ def perform(config, animation, bpm=None, beat=False):
     from shelter_core.avatar import AVATAR
     if not AVATAR.builtin:
         raise ValueError("Сначала выберите персонажа с 3D-моделью в разделе «Персонаж».")
+    if animation in TURNS:
+        from shelter_core import bus
+        BEAT.stop()
+        AVATAR.set_seated(False)
+        AVATAR.start(dialogue=False)
+        motion_id = uuid.uuid4().hex
+        AVATAR.hold_motion(3, motion_id)
+        bus.publish("avatar_motion", animation=animation, motion_id=motion_id)
+        return "Поворачиваюсь."
     persona = config.get("persona") or {}
     custom = next((item for item in persona.get("animations", []) if item["id"] == animation), None)
     custom = custom or next((item for item in persona.get("animations", []) if item.get("role") == animation), None)
@@ -211,8 +234,9 @@ def perform(config, animation, bpm=None, beat=False):
     BEAT.stop()
     motion_id = uuid.uuid4().hex if animation != "stop" else ""
     if animation != "stop":
-        durations = {"wave": 5.3, "nod": 1.2, "bow": 4, "dance": 1800}
-        AVATAR.hold_motion(durations.get(animation, 1800 if (custom or {}).get("loop") else 600), motion_id)
+        durations = {"wave": 5.3, "nod": 1.2, "bow": 4, "heart": 5.5, "dance": 1800}
+        default_duration = 5.5 if animation.startswith("openani-") and not custom else 1800 if (custom or {}).get("loop") else 600
+        AVATAR.hold_motion(durations.get(animation, default_duration), motion_id)
     else:
         AVATAR.set_seated(False)
         AVATAR.hold_motion(0)

@@ -10,6 +10,7 @@ import numpy as np
 
 ROOT = ROOT_PATH
 LIBRARY = None
+_LIP_ACOUSTIC = None
 ERROR = ""
 try:
     name = "jarvis_native.dll" if os.name == "nt" else "libjarvis_native.so"
@@ -27,6 +28,11 @@ try:
         lib.jarvis_media_snapshot.argtypes = [c.c_void_p,c.c_size_t]; lib.jarvis_media_snapshot.restype = c.c_ssize_t
         lib.jarvis_media_control.argtypes = [c.c_uint,c.c_char_p,c.c_size_t]; lib.jarvis_media_control.restype = c.c_int
         LIBRARY = lib
+        # Older installations can keep using ABI v1 before replacing the DLL.
+        _LIP_ACOUSTIC = getattr(lib, "jarvis_lip_acoustic", None)
+        if _LIP_ACOUSTIC is not None:
+            _LIP_ACOUSTIC.argtypes = [c.c_void_p, c.c_size_t, c.c_void_p, c.c_size_t, c.c_uint, c.c_size_t]
+            _LIP_ACOUSTIC.restype = c.c_ssize_t
 except (OSError, AttributeError, RuntimeError) as error:
     ERROR = str(error)
 
@@ -41,6 +47,17 @@ def resample_poly(samples, up, down):
     count = LIBRARY.jarvis_resample(x.ctypes.data,len(x),result.ctypes.data,len(result),up,down)
     if count < 0: raise RuntimeError("Native resampling failed")
     return result
+
+
+def lip_acoustic(samples, rate, step):
+    if (_LIP_ACOUSTIC is None or samples.ndim != 1 or int(rate) != rate
+            or not 1 <= rate <= 0xffffffff or not 1 <= step <= rate):
+        return None
+    x = np.ascontiguousarray(samples, dtype=np.float32)
+    frames = (len(x) + step - 1) // step
+    result = np.empty((frames, 5), dtype=np.float64)
+    written = _LIP_ACOUSTIC(x.ctypes.data, len(x), result.ctypes.data, frames, int(rate), step)
+    return result.round(4).tolist() if written == frames else None
 
 
 class Ring:

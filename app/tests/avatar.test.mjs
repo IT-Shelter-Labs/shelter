@@ -13,15 +13,17 @@ import * as THREE from 'three';
 import { RigMotion } from '../src/avatar/motion.ts';
 import { validateGlb } from '../src/avatar/assets.ts';
 import { Travel, destination } from '../src/avatar/desktop.ts';
-import { Locomotion, heading, turnTowards } from '../src/avatar/locomotion.ts';
+import { Locomotion, PoseClip, heading, tailoredIdle, turnTowards } from '../src/avatar/locomotion.ts';
 import { VRMHumanBoneList, VRMHumanBoneParentMap } from '@pixiv/three-vrm';
 import { VRMAnimationLoaderPlugin } from '@pixiv/three-vrm-animation';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { readFile } from 'node:fs/promises';
-import { SpringScale } from '../src/avatar/physics.ts';
+import { AvatarPhysics, SpringScale } from '../src/avatar/physics.ts';
 import { Lips } from '../src/avatar/lips.ts';
 import { StateLayer } from '../src/avatar/state.ts';
 import { Seating, seatPoint } from '../src/avatar/seating.ts';
+import { repairFacialSkinning } from '../src/avatar/rigCompatibility.ts';
+import { AvatarAppearance } from '../src/avatar/appearance.ts';
 import { VRMSpringBoneJoint, VRMSpringBoneManager } from '@pixiv/three-vrm';
 
 function rig() {
@@ -32,6 +34,58 @@ function rig() {
   } };
   return { motion: new RigMotion(humanoid), bones };
 }
+
+test('carrier inertia trails motion, settles and discards a teleport', () => {
+  const physics = new AvatarPhysics({ getNormalizedBoneNode: () => null });
+  physics.displace(.12, 0);
+  physics.update(1 / 30);
+  assert.ok(physics.roll > 0 && physics.roll < .18);
+  for (let frame = 0; frame < 180 && physics.active; frame++) physics.update(1 / 30);
+  assert.equal(physics.active, false);
+  assert.ok(Math.abs(physics.roll) < 1e-8);
+  physics.displace(4, 0);
+  physics.update(1 / 30);
+  assert.equal(physics.active, false);
+});
+
+test('head hit kicks the neck and returns to the authored pose without drift', () => {
+  const neck = new THREE.Object3D();
+  neck.rotation.y = .3;
+  const base = neck.quaternion.clone();
+  const head = new THREE.Object3D();
+  neck.add(head);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, .1, 10);
+  camera.position.z = 3;
+  camera.updateMatrixWorld(true);
+  const physics = new AvatarPhysics({ getNormalizedBoneNode: name => name === "head" ? head : neck });
+  assert.equal(physics.tapHead(.95, .95, camera, 320, 320, 1), false);
+  assert.equal(physics.tapHead(.52, .48, camera, 320, 320, 1), true);
+  physics.update(1 / 30);
+  assert.ok(neck.quaternion.angleTo(base) > .05);
+  for (let frame = 0; frame < 120; frame++) {
+    physics.restoreHead();
+    physics.update(1 / 30);
+  }
+  assert.ok(neck.quaternion.angleTo(base) < .001);
+  assert.equal(physics.active, false);
+});
+
+test('OpenANI heart contains five seconds of moving tracks on both arms', async () => {
+  const raw = await readFile(new URL('../public/animations/openani-heart.vrma', import.meta.url));
+  const bytes = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  validateGlb(bytes, 'VRMC_vrm_animation');
+  const loader = new GLTFLoader();
+  loader.register(parser => new VRMAnimationLoaderPlugin(parser));
+  const [animation] = (await loader.parseAsync(bytes, '')).userData.vrmAnimations;
+  assert.equal(animation.duration, 5);
+  for (const bone of ['leftUpperArm', 'rightUpperArm', 'leftHand', 'rightHand']) {
+    const track = animation.humanoidTracks.rotation.get(bone);
+    assert.ok(track && track.values.length >= 600 && track.values.every(Number.isFinite));
+    const start = new THREE.Quaternion().fromArray(track.values);
+    const raised = new THREE.Quaternion().fromArray(track.values, 70 * 4);
+    assert.ok(start.angleTo(raised) > .08);
+  }
+});
 
 test('character state eases back to neutral and yields arms to authored gestures', () => {
   const bones = new Map();
@@ -118,14 +172,14 @@ test('authored seated clips bend knees and release smoothly on both VRM versions
 
 test('gesture timeline expires and old finger poses are cleared', () => {
   const { motion, bones } = rig();
-  motion.apply(2);
+  motion.apply(2, 0);
   const rest = bones.get('rightUpperArm').quaternion.clone();
   motion.start('wave', 2);
   motion.apply(3);
   bones.get('rightIndexIntermediate').quaternion.setFromAxisAngle(new THREE.Vector3(0,0,1), 1.3);
   motion.apply(3.1);
   assert.ok(bones.get('rightIndexIntermediate').quaternion.angleTo(new THREE.Quaternion()) < 1e-7);
-  motion.apply(8);
+  motion.apply(8, 0);
   assert.equal(motion.gesture, 'stop');
   assert.ok(rest.angleTo(bones.get('rightUpperArm').quaternion) < 1e-7);
 });
@@ -253,6 +307,46 @@ test('bundled full-body walk retargets to VRM 0 and 1, follows distance and keep
   assert.ok(Math.abs(legs[0].x + legs[1].x) < 1e-6, 'old and new VRM skeletons need opposite X rotations');
 });
 
+test('standard avatars use the full idle clip even when fitted clothing is present', async () => {
+  const clips = await motions();
+  const vrm = walkingRig('0');
+  vrm.meta.title = 'MW Miku';
+  const locomotion = new Locomotion(vrm, clips, { fittedClothes: true });
+  const reference = new PoseClip(clips[0], vrm);
+  for (const phase of [.4, 1.7]) {
+    reference.sample(phase);
+    locomotion.update(1, phase, false, 0, 0, { x: 0, y: 0 }, 1, 'stop');
+    for (const name of ['hips', 'spine', 'neck', 'leftUpperLeg', 'rightFoot', 'leftHand']) {
+      const actual = vrm.humanoid.getNormalizedBoneNode(name);
+      assert.ok(actual.quaternion.angleTo(reference.bones.get(name).quaternion) < 1e-6, name);
+    }
+    const position = vrm.humanoid.getNormalizedBoneNode('hips').position;
+    const expected = reference.bones.get('hips').position;
+    assert.ok(Math.hypot(position.x - expected.x, position.z - expected.z) < 1e-8);
+  }
+  locomotion.dispose();
+  reference.dispose();
+});
+
+test('the dedicated idle stance is selected only for the three catalog characters', () => {
+  const matches = (title, ...names) => {
+    const scene = new THREE.Group();
+    for (const name of names) {
+      const bone = new THREE.Bone();
+      bone.name = name;
+      scene.add(bone);
+    }
+    return tailoredIdle({ meta: { metaVersion: '0', title }, scene });
+  };
+  assert.ok(matches('Mita', 'Skirt_F_2'));
+  assert.ok(matches('Ryuko Mataoi'));
+  assert.ok(matches('1', '119joint_HairB_1', '201joint_skirt_0_0'));
+  assert.ok(matches('Hoshimi', '34joint_HairS1_01'));
+  assert.equal(matches('1', '201joint_skirt_0_0'), false);
+  assert.equal(matches('Pippa', 'Skirt_F_2'), false);
+  assert.equal(matches('MW Miku'), false);
+});
+
 test('the authored dance moves the body and loops without accumulating drift', async () => {
   const vrm = walkingRig('1'), l = new Locomotion(vrm, await motions());
   const sample = phase => {
@@ -301,6 +395,52 @@ test('resting arms point down for either local arm orientation', () => {
     motion.apply(1);
     assert.ok(lower.getWorldPosition(new THREE.Vector3()).y < -0.2);
   }
+});
+
+test('Ryuko facial skinning moves the iris with the head while retaining body weights', () => {
+  const scene = new THREE.Group();
+  const hips = new THREE.Bone(), head = new THREE.Bone();
+  hips.add(head);
+  scene.add(hips);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([.04, 1.68, -.11, 0, .9, 0], 3));
+  geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([0, 0, 0, 0, 0, 0, 0, 0], 4));
+  geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0], 4));
+  const mesh = new THREE.SkinnedMesh(geometry);
+  mesh.name = '7_bodya_01_0_0';
+  mesh.bind(new THREE.Skeleton([hips, head]));
+  scene.add(mesh);
+  repairFacialSkinning({ scene, meta: { metaVersion: '0', title: 'Ryuko Mataoi' },
+    humanoid: { getRawBoneNode: name => ({ hips, head })[name] } });
+
+  assert.equal(geometry.attributes.skinIndex.getX(0), 1);
+  assert.equal(geometry.attributes.skinIndex.getX(1), 0);
+  head.position.x = .03;
+  scene.updateMatrixWorld(true);
+  assert.ok(Math.abs(mesh.getVertexPosition(0, new THREE.Vector3()).x - .07) < 1e-6);
+});
+
+test('wardrobe selection and hair tint apply only to compatible tagged parts', () => {
+  const scene = new THREE.Group();
+  const make = tags => {
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial());
+    mesh.material.userData.openanimates = tags;
+    scene.add(mesh);
+    return mesh;
+  };
+  const coat = make({role:'garment', outfits:['coat']});
+  const shirt = make({role:'garment', outfits:['shirt']});
+  const hair = make({role:'hair'});
+  const skin = make({role:'skin'});
+  const wardrobe = new AvatarAppearance({scene, meta:{metaVersion:'1'}});
+  assert.deepEqual(wardrobe.controls.outfits, ['coat', 'shirt']);
+  wardrobe.apply({outfit:'shirt', hair:'#ff0000'});
+  assert.equal(coat.visible, false);
+  assert.equal(shirt.visible, true);
+  assert.equal(hair.material.color.getHex(), 0xff0000);
+  assert.equal(skin.material.color.getHex(), 0xffffff);
+  wardrobe.apply();
+  assert.equal(hair.material.color.getHex(), 0xffffff);
 });
 
 function glb(data) {

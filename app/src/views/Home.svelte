@@ -14,7 +14,7 @@
   import ChatCard from "../components/home/ChatCard.svelte";
   import TextCard from "../components/home/TextCard.svelte";
   import { app, get, set, saveNow, toast, toastError } from "../lib/store.svelte";
-  import { api } from "../lib/api";
+  import CommandGuide from "../components/home/CommandGuide.svelte";
   import { ask } from "../lib/dialog.svelte";
   import { flip } from "svelte/animate";
 
@@ -27,7 +27,7 @@
     tasks: { title: "Задачи", icon: ListChecks, view: TasksCard },
     text: { title: "Действия с текстом", icon: Type, view: TextCard, wide: true },
     chat: { title: "Написать текстом", icon: MessageSquare, view: ChatCard, wide: true },
-    tips: { title: "Что можно сказать", icon: Lightbulb, view: null, wide: true },
+    tips: { title: "Что можно сказать", icon: Lightbulb, view: CommandGuide, wide: true },
     extensions: { title: "Виджеты дополнений", icon: LayoutGrid, view: ExtensionWidgets },
   };
   const DEFAULT: Card[] = ["history", "quick", "timers", "music", "tasks", "text", "chat", "tips", "extensions"].map((id) => ({ id, on: id !== "extensions" }));
@@ -114,12 +114,6 @@
     set("ui.home.layouts", rest);
   }
 
-  const examples = [
-    { group: "Компьютер", items: ["Открой браузер", "Сверни все окна", "Громкость на тридцать", "Выключи компьютер через час"] },
-    { group: "Игры и стрим", items: ["Запусти Стим", "Выключи микрофон в дискорде", "Сохрани момент", "Что сейчас играет?"] },
-    { group: "Время и дела", items: ["Таймер на пять минут", "Напомни через час сделать перерыв", "Какие у меня напоминания?", "Доброе утро"] },
-    { group: "Можно и намёком", items: ["Хочется послушать музыку", "Надо бы не забыть про чайник", "Как-то тихо тут", "Какая погода завтра?"] },
-  ];
 </script>
 
 {#if app.connectionError}
@@ -173,18 +167,7 @@
           {/if}
         </div>
         {#if card.on && !editing}
-          {#if card.id === "tips"}
-            <p class="dim small">{uiText("Примеры для русской речи. Язык интерфейса не меняет язык распознавания.")}</p>
-            <div class="tips">
-              {#each examples as g}
-                <div><b>{uiText(g.group)}</b>
-                  {#each g.items as phrase}<button class="phrase" title={uiText("Нажмите — Джарвис выполнит")} disabled={!app.status} onclick={() => api.ask(phrase)}>«{phrase}»</button>{/each}
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <meta.view />
-          {/if}
+          <meta.view />
         {:else if !card.on}
           <p class="dim small">{uiText("Скрыта — не обновляется и не нагружает компьютер.")}</p>
         {/if}
@@ -264,35 +247,6 @@
   }
   .small {
     font-size: 12.5px;
-  }
-  .tips {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 10px;
-    margin-top: 6px;
-  }
-  .tips b {
-    display: block;
-    font-size: 13px;
-    color: var(--accent-2);
-    margin-bottom: 2px;
-  }
-  .phrase {
-    display: block;
-    text-align: left;
-    border: none;
-    background: transparent;
-    color: var(--text-2);
-    font: inherit;
-    font-size: 13px;
-    padding: 3px 6px;
-    margin: 0 -6px;
-    border-radius: 7px;
-    cursor: pointer;
-  }
-  .phrase:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--text);
   }
   @media (max-width: 760px) {
     .cards {

@@ -33,7 +33,7 @@ class IntegrationActions(unittest.TestCase):
                                                                 "args": {"companionId": 8, "resource": "iron-ore", "count": 5}})
 
     def test_hoi_advance_waits_for_player_choice_and_has_a_bound(self):
-        with patch.object(hoi4_link.integrations, "execute", return_value=("data", '{"status":"started"}')) as call:
+        with patch.object(hoi4_link.integrations, "execute", return_value=("data", {"text": "started", "data": {"background": True}})) as call:
             self.assertIn("started", hoi4_link.action({}, "advance", days=3)["text"])
             data = json.loads(call.call_args.args[1])
             self.assertEqual(data["tool"], "hoi4_advance")

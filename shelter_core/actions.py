@@ -26,6 +26,10 @@ ROOT = ROOT_DIR
 # Окно на Rust рисует видеокарта: вчетверо легче Tk. Если exe нет (не собран,
 # другая ОС) — работает прежнее окно на Python.
 HUD_EXE = os.path.join(ROOT, "bin", "jarvis-hud.exe" if os.name == "nt" else "jarvis-hud")
+if os.name == "nt":
+    project_hud = os.path.join(ROOT, "hud", "target", "release", "jarvis-hud.exe")
+    if os.path.isfile(project_hud):
+        HUD_EXE = project_hud
 PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
 # Через этот файл открытому окну сообщается новый заголовок и срок жизни.
 OVERLAY_STATE = os.path.join(ROOT_DIR,

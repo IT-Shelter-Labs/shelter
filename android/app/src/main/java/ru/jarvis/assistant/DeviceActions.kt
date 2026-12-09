@@ -93,17 +93,26 @@ internal class DeviceActions(
             "тик ток", "тикток", "tik tok", "tiktok" -> "tiktok"
             "ютуб", "ютьюб", "you tube" -> "youtube"
             "телеграм", "телеграмм" -> "telegram"
+            "инстаграм", "инстаграмм" -> "instagram"
+            "ватсап", "вотсап", "вотс апп", "whats app" -> "whatsapp"
             else -> name
+        }
+        val standardPackage = when (alias) {
+            "tiktok" -> "com.zhiliaoapp.musically"
+            "youtube" -> "com.google.android.youtube"
+            "telegram" -> "org.telegram.messenger"
+            "instagram" -> "com.instagram.android"
+            "whatsapp" -> "com.whatsapp"
+            else -> null
         }
         val apps = options.filter {
             val info = it.activityInfo
             info.packageName != context.packageName &&
-                (commandWords(it.loadLabel(pm).toString()) == alias ||
+                (info.packageName == standardPackage || commandWords(it.loadLabel(pm).toString()) == alias ||
                     alias == "tiktok" && info.packageName in TikTokVoiceService.PACKAGES)
         }.distinctBy { it.activityInfo.packageName }
         if (apps.isEmpty()) return "Приложение с таким названием не найдено."
-        val app = if (alias == "tiktok") apps.firstOrNull { it.activityInfo.packageName == "com.zhiliaoapp.musically" }
-            ?: apps.singleOrNull() else apps.singleOrNull()
+        val app = apps.firstOrNull { it.activityInfo.packageName == standardPackage } ?: apps.singleOrNull()
         if (app == null) return "Есть несколько приложений с таким названием. Откройте нужное вручную."
         val intent = launcher.setClassName(app.activityInfo.packageName, app.activityInfo.name)
         val title = app.loadLabel(pm).toString()

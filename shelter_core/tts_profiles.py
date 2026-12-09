@@ -31,7 +31,9 @@ class ModelProfiles:
         if meta["base_revision"]!=base.name:
             raise ValueError("Обученный голос рассчитан на другую версию базовой модели")
         weights=Path(adapter)/"adapter.safetensors"
-        if hashlib.sha256(weights.read_bytes()).hexdigest()!=meta["sha256"]:
+        with weights.open("rb") as source:
+            checksum = hashlib.file_digest(source, "sha256").hexdigest()
+        if checksum != meta["sha256"]:
             raise ValueError("Контрольная сумма обученного голоса не совпадает")
         self.adapted=load_file(str(weights),device="cpu")
         if set(self.adapted)!=set(meta["parameters"]):

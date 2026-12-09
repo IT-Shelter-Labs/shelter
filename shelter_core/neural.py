@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from shelter_core import tts_auth
+from shelter_core import bus, tts_auth
 from shelter_core.process_runtime import service_options
 
 ROOT = ROOT_DIR
@@ -25,7 +25,10 @@ _state = {"phase": "idle", "reason": ""}
 
 def _set(phase, reason=""):
     global _state
-    _state = {"phase": phase, "reason": reason}
+    state = {"phase": phase, "reason": reason}
+    if state != _state:
+        _state = state
+        bus.publish("voice_status")
 
 
 def status():
@@ -39,6 +42,22 @@ def _python(config):
         path = os.path.join(ROOT, given)
         return path if os.path.isfile(path) else None
     return clone_python()
+
+
+def effective_engine(config, selected):
+    if selected != "auto":
+        return selected
+    from shelter_core import voice_assets
+
+    if not _python(config):
+        return "piper"
+    clone = (config.get("tts") or {}).get("clone") or {}
+    model = clone.get("model", voice_assets.BASE)
+    if model in voice_assets.OFFICIAL:
+        available = voice_assets.cached(model) is not None
+    else:
+        available = not voice_assets.missing(os.path.join(ROOT, model))
+    return "clone" if available else "piper"
 
 
 def _nvidia():

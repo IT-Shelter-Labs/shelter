@@ -9,8 +9,8 @@
 import copy
 
 # Разделы целиком и отдельные ключи, которые можно менять «на ходу».
-LIVE_SECTIONS = ("ui", "gaming", "confirm", "discord", "obs", "location", "search", "home", "plugins", "factorio")
-LIVE_KEYS = {"wake": ("earcon", "duck", "close_after_action"), "tts": ("reply_sentences", "pronunciations"),
+LIVE_SECTIONS = ("ui", "gaming", "confirm", "discord", "obs", "location", "search", "home", "plugins", "factorio", "personal")
+LIVE_KEYS = {"wake": ("earcon", "duck", "close_after_action", "hotkey_once"), "tts": ("reply_sentences", "pronunciations"),
              "llm": ("tools", "system", "action_plans")}
 
 

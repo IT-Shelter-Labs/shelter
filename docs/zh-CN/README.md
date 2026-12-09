@@ -5,9 +5,9 @@
 ![Shelter 封面，展示桌面界面及 Pippa、Yuki、Jarvis 和 Manju](../media/shelter-cover-characters.webp)
 
 <p align="center">
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-windows-x64-setup.exe"><img src="../media/download-windows.png" width="190" height="58" alt="下载 Windows 10/11 x64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-linux-x86_64.tar.gz"><img src="../media/download-linux.png" width="190" height="58" alt="下载 Linux x86_64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.10/Shelter-0.1.0-alpha.10-android-test.apk"><img src="../media/download-android.png" width="190" height="58" alt="下载 Shelter Android 版"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-windows-x64-setup.exe"><img src="../media/download-windows.png" width="190" height="58" alt="下载 Windows 10/11 x64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-linux-x86_64.tar.gz"><img src="../media/download-linux.png" width="190" height="58" alt="下载 Linux x86_64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-android-test.apk"><img src="../media/download-android.png" width="190" height="58" alt="下载 Shelter Android 版"></a>
 </p>
 
 [游戏模组 ZIP](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.3/Shelter-0.1.0-alpha.3-game-mods.zip) · [Jarvis v4 语音权重](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.5/Shelter-Jarvis-voice-v4.safetensors) · [所有版本](https://github.com/IT-Shelter-Labs/shelter/releases)
@@ -62,7 +62,7 @@ npm --prefix app ci
 npm --prefix app run desktop:build
 ```
 
-启动 `app/src-tauri/target/release/Jarvis.exe`。为保持兼容性，可执行文件沿用原名。要构建 Windows 安装程序，请运行 `npm --prefix app run desktop:bundle`。
+启动 `bin/Shelter.exe`。每次构建 Windows 桌面应用都会更新这个启动文件。要构建 Windows 安装程序，请运行 `npm --prefix app run desktop:bundle`。
 
 | 目录 | 内容 |
 | --- | --- |

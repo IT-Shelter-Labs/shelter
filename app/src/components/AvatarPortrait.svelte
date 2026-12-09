@@ -3,7 +3,7 @@
 
   import { invoke } from "@tauri-apps/api/core";
   import { UserRound } from "@lucide/svelte";
-  let { path, name }: { path?: string; name: string } = $props();
+  let { path, name, fallback }: { path?: string; name: string; fallback?: string } = $props();
   let image = $state("");
   $effect(() => {
     const source = path;
@@ -22,8 +22,8 @@
 </script>
 
 <div class="portrait">
-  {#if image}
-    <img src={image} alt={name} loading="lazy" />
+  {#if image || fallback}
+    <img src={image || fallback} alt={name} loading="lazy" />
   {:else}
     <div class="placeholder"><UserRound size={36} strokeWidth={1.35} aria-hidden="true" /><span>{uiText("Портрет не подключён")}</span></div>
   {/if}

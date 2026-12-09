@@ -10,7 +10,7 @@ SKIP = {
     "node_modules", "target", "dist", "build", ".gradle", ".kotlin", ".cxx", "__pycache__", "gen", ".git", ".idea",
     "data", "secrets", "models", "logs", "run", "release", "reports", "datasets", "runtime",
 }
-DOCS = {"README.md","GUIDE.md","DEVELOPMENT.md","DESKTOP_INPUT.md","PLATFORMS.md","LINUX.md","ANDROID_CLIENT.md","AVATARS.md","COMPANION.md","CHANNELS.md","CLOUD_MODELS.md","GAMES.md","MINECRAFT.md","SCENARIOS.md","PLUGINS.md","PUBLIC_RELEASE.md","RUNTIME.md"}
+DOCS = {"README.md","GUIDE.md","DEVELOPMENT.md","DESKTOP_INPUT.md","PLATFORMS.md","LINUX.md","ANDROID_CLIENT.md","AVATARS.md","AVATAR_STUDIO.md","COMPANION.md","CHANNELS.md","CLOUD_MODELS.md","GAMES.md","MINECRAFT.md","SCENARIOS.md","PLUGINS.md","PUBLIC_RELEASE.md","RUNTIME.md","MODELS_AND_MEMORY_GUIDE.md","VOICE_MODEL_UPDATES.md"}
 USAGE_DOCS = ("connections.md", "desktop.md", "games.md", "memory.md", "settings.md")
 DOC_LOCALES = ("ru", "ja", "zh-CN")
 TRANSLATED_DOCS = ("README.md", "GUIDE.md", "CONTRIBUTING.md", "SECURITY.md", "THIRD_PARTY.md")
@@ -29,6 +29,14 @@ PUBLIC_MODELS = {
     "vain": "cc5ff9f75cee98a9f802f7fdff4da9110a07161aad193949245bc5a2864c643a",
 }
 EXT = {".py",".rs",".toml",".lock",".json",".svelte",".ts",".css",".html",".mjs",".cjs",".sh",".yml",".yaml",".md",".nsh",".xml",".kt",".kts",".properties",".jar",".java",".sc",".bat",".ico",".rc",".png",".vrma",".svg",".lua",".mod"}
+MOTION_NOTICES = {
+    "android/NOTICE.lucide",
+    "app/public/animations/OPENANI-1-LICENSE.txt",
+    "app/public/animations/OPENANI-1-NOTICE.txt",
+    "app/public/animations/OPENANIMATES-LICENSE.txt",
+    "tools/openani_runtime/LICENSE",
+    "tools/openani_runtime/NOTICE",
+}
 
 def selected(root=ROOT):
     for path in root.iterdir():
@@ -39,6 +47,12 @@ def selected(root=ROOT):
             if any(p.lower() in SKIP for p in relative.parts) or path.is_symlink(): continue
             if not path.is_file(): continue
             if path.name in {"local.properties","linux_review_env.py","compare_jarvis_qwen.py"} or path.name.endswith((".bak",".tmp")): continue
+            public_path = path.relative_to(root)
+            if public_path.as_posix() in MOTION_NOTICES or (
+                    public_path.parts[:3] == ("tools", "openani_runtime", "gesture-clips")
+                    and len(public_path.parts) == 5 and path.name == "motion.npz"):
+                yield path
+                continue
             if path.suffix in EXT or path.name in {
                 "gradlew", "gradlew.bat", "Cargo.lock", "MINDCRAFT-LICENSE", "MINEPAL-LICENSE", "AI-COMPANION-LICENSE"
             }: yield path

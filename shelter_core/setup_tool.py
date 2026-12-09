@@ -186,6 +186,8 @@ def check():
         "ollama": {"ok": bool(ollama_executable() or _ollama_alive()), "running": bool(_ollama_alive()),
                    "models": ollama_models()},
         "clone": {"ok": clone_ready},
+        "jarvis-voice": {"ok": all(voice_assets.present(os.path.join(ROOT, voice_assets.JARVIS_ADAPTER, name))
+                                   for name in ("manifest.json", "adapter.safetensors"))},
         "silero": {"ok": importlib.util.find_spec("torch") is not None and os.path.isfile(os.path.join(MODELS, "silero", "v5_6_ru.pt"))},
     }
 

@@ -188,8 +188,7 @@ async fn core_post(core: CoreRef<'_>, path: String, body: Value) -> Result<Value
         return Err(format!("Приложение не поддерживает запрос {path}"));
     }
     let core = core.inner().clone();
-    // Запись образца голоса длится до 20 секунд — обычного таймаута мало.
-    let long = routes::long_request(&path);
+    let long = routes::long_request(&path, &body);
     tauri::async_runtime::spawn_blocking(move || core.post_with(&path, body, long)).await.map_err(|e| e.to_string())?
 }
 
@@ -403,6 +402,7 @@ pub fn run() {
             std::thread::spawn(move || loop {
                 monitor.tick(&handle);
                 avatar::persist();
+                avatar::reap_idle(&handle);
                 std::thread::sleep(Duration::from_millis(500));
             });
             core.pump_events(app.handle().clone());

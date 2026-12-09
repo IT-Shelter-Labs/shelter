@@ -1,6 +1,7 @@
 // Связь окна с бэкендом (Rust) и через него — с ядром Джарвиса.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AvatarLook } from "../avatar/appearance";
 
 export type CoreState = {
   running: boolean;
@@ -33,6 +34,7 @@ export type CoreStatus = {
   wake_word: string;
   workers: Record<string, { state: string; error: string }>;
   confirming?: boolean;
+  confirmation_needs_wake?: boolean;
   executing?: boolean;
   task?: string;
   queued?: number;
@@ -43,6 +45,8 @@ export type FeedEvent = { kind: string; time: number; text?: string; name?: stri
 export type AudioDevice = { index: number; name: string; default: boolean; backend?: string };
 
 /** Персонаж: характер, обращение, голос и внешность (personas/<id>/persona.json). */
+export type AvatarCatalogEntry = { id: string; name: string; author: string; bytes: number; source: string; installed: boolean };
+
 export type Persona = {
   wake_words?: string[];
   appearance?: string;
@@ -62,7 +66,8 @@ export type Persona = {
   avatar?: { type?: "hud" | "vrm"; model?: string; preview?: string; credit?: string; source?: string; scale?: number; motion?: number;
              accessories?: import('../avatar/accessories').Accessory[]; lips?: 'auto'|'audio'|'off'; lip_delay?: number; reactions?: boolean; gaze?: boolean;
              framing?: "portrait" | "full"; desktop_framing?: "full" | "waist" | "portrait";
-             walk?: "natural" | "formal"; fps?: number; bpm?: number; subtitles?: boolean; idle_motion?: boolean };
+             walk?: "natural" | "formal"; fps?: number; bpm?: number; subtitles?: boolean; idle_motion?: boolean; physics?: boolean;
+             spring_gravity?: number; spring_stiffness?: number; look?: AvatarLook };
   animations?: { id: string; name: string; file: string; phrases: string[]; loop?: boolean; role?: string }[];
 };
 
@@ -174,7 +179,8 @@ export const api = {
   setHotkey: (combo: string) => invoke<void>("set_hotkey", { combo }),
   voiceRecord:(seconds: number, target = "") => invoke<{ path: string; text: string; seconds: number }>("core_post", { path: "/api/voice/record", body: { seconds, target } }),
   voiceImport: (path: string, target = "") => invoke<{ path: string; text: string; seconds: number }>("core_post", { path: "/api/voice/import", body: { path, target } }),
-  personas: () => invoke<{ active: string; personas: Persona[] }>("core_get", { path: "/api/personas" }),
+  personas: () => invoke<{ active: string; personas: Persona[]; catalog?: AvatarCatalogEntry[] }>("core_get", { path: "/api/personas" }),
+  downloadAvatar: (id: string) => invoke<Persona>("core_post", { path: "/api/persona/download", body: { id } }),
   persona: (id: string) => invoke<{ ok: boolean; active: string }>("core_post", { path: "/api/persona", body: { id } }),
   personaSave: (persona: Partial<Persona>) => invoke<{ ok: boolean; persona: Persona }>("core_post", { path: "/api/persona/save", body: { persona } }),
   personaDelete: (id: string) => invoke<{ ok: boolean }>("core_post", { path: "/api/persona/delete", body: { id } }),

@@ -3,14 +3,15 @@
   import { t as uiText } from "../lib/i18n.svelte";
   import TelegramAccount from "../components/TelegramAccount.svelte";
   import DiscordVoice from "../components/DiscordVoice.svelte";
+  import PersonalConnections from "../components/PersonalConnections.svelte";
 
   // Подключения: что поддерживается, что нужно, проверка отдельно от сохранения.
-  import { ArrowUp, Lightbulb, Clapperboard, Headphones, Gamepad2, Smartphone, Puzzle, Send, CircleCheck, CircleAlert, LoaderCircle, Eye, EyeOff } from "@lucide/svelte";
+  import { ArrowUp, Lightbulb, Clapperboard, Headphones, Gamepad2, Smartphone, Puzzle, Send, CalendarDays, CircleCheck, CircleAlert, LoaderCircle, Eye, EyeOff } from "@lucide/svelte";
   import Integrations from "../components/Integrations.svelte";
   import PairedDevices from "../components/PairedDevices.svelte";
   import Plugins from "../components/Plugins.svelte";
   import Toggle from "../components/Toggle.svelte";
-  import { app, get, set, toast, toastError, saveNow, nav } from "../lib/store.svelte";
+  import { app, get, set, toast, toastError, saveNow, applySettings, nav } from "../lib/store.svelte";
   import { api } from "../lib/api";
   import { invoke } from "@tauri-apps/api/core";
 
@@ -50,6 +51,8 @@
   }
 
   const cards = $derived([
+    { id: "personal", icon: CalendarDays, title: "Почта и календарь", about: "Входящие Gmail и Mail, черновики ответов, события и напоминания Google Calendar.",
+      state: get("personal.mail.address", "") || get("personal.calendar.ical_secret", "") ? "configured" : "off", where: "На ПК и сопряжённом Android" },
     { id: "home", icon: Lightbulb, title: "Умный дом", about: "Управляйте светом, розетками и другой техникой голосом или в сценариях. Подключите Home Assistant или Умный дом Яндекса.",
       state: get("smarthome.enabled", false) ? (ha.url || yandex.token ? "on" : "need") : "off", where: "Ваша локальная сеть или облако Яндекса" },
     { id: "obs", icon: Clapperboard, title: "OBS Studio", about: "Запись, повторы, сцены, источники и микрофон через WebSocket OBS.",
@@ -110,7 +113,9 @@
 <div id="connection-panel" class="connection-panel" role="region" tabindex="-1"
   aria-label={uiText(cards.find((card) => card.id === open)?.title ?? "Подключения")} bind:this={panel}>
   <button class="btn ghost sm return" onclick={backToConnections}><ArrowUp size={14} />{uiText("К списку подключений")}</button>
-{#if open === "home"}
+{#if open === "personal"}
+  <PersonalConnections />
+{:else if open === "home"}
   <section class="card fade-in">
     <div class="card-head"><h3><Lightbulb size={18} />{uiText(" Умный дом")}</h3><Toggle label={uiText("Умный дом включён")} checked={get("smarthome.enabled", false)} onchange={(v) => set("smarthome.enabled", v)} /></div>
     <ol class="steps">
@@ -189,18 +194,23 @@
     <div class="card-head"><h3><Smartphone size={18} />{uiText(" Телефон")}</h3><Toggle label={uiText("Пульт для телефона")} checked={get("companion.enabled", false)} onchange={(v) => set("companion.enabled", v)} /></div>
     <ol class="steps">
       <li>{uiText("Включите пульт и выберите, откуда к нему можно подключаться.")}</li>
-      <li>{uiText("На телефоне в той же Wi-Fi сети откройте адрес ")}<span class="mono">{uiText("http://<IP компьютера>:")}{uiText(get("companion.port", 8765))}</span>{uiText(" и введите код доступа.")}</li>
+      <li>{uiText("Отсканируйте QR-код в приложении Shelter на Android или введите адрес и код вручную.")}</li>
       <li>{uiText("Телефон показывает реальный итог задачи. Повтор одного и того же нажатия не выполняет действие дважды.")}</li>
     </ol>
-    <PairedDevices kind="phone" />
     <div class="form">
       <label class="field"><span>{uiText("Откуда можно подключаться")}</span>
         <select value={get("companion.host", "127.0.0.1")} onchange={(e) => set("companion.host", e.currentTarget.value)}>
           <option value="127.0.0.1">{uiText("Только с этого компьютера")}</option>
-          <option value="0.0.0.0">{uiText("Из домашней сети (Wi-Fi)")}</option>
+          <option value="0.0.0.0">{uiText("Из домашней сети (Ethernet или Wi-Fi)")}</option>
         </select>
         <span class="help">{uiText("Не открывайте этот порт в интернет. Для доступа извне используйте VPN (например Tailscale)")}</span></label>
     </div>
+    {#if app.dirtyReasons.includes("связь с телефоном")}
+      <button class="btn" onclick={() => applySettings().catch(toastError)}>{uiText("Применить и перезапустить")}</button>
+    {/if}
+    <PairedDevices kind="phone" />
+    <Toggle label={uiText("Обмен файлами с телефоном")} checked={get("companion.files_enabled", false)} onchange={(v) => set("companion.files_enabled", v)} />
+    <p class="about">{uiText("Только сопряжённые телефоны. Положите файлы для телефона в data/phone-files/outbox; полученные файлы появятся в data/phone-files/inbox. Другие папки не доступны. Для передачи вне доверенной сети используйте HTTPS или VPN.")}</p>
   </section>
 {:else if open === "telegram"}
   <section class="card fade-in">

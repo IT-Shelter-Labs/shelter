@@ -222,9 +222,32 @@ def _validate(data):
         raise ValueError("артикуляция: auto, audio или off")
     if type(avatar.get("lip_delay", 0)) not in (int, float) or not math.isfinite(avatar.get("lip_delay", 0)) or not -.1 <= avatar.get("lip_delay", 0) <= .3:
         raise ValueError("задержка губ: от -0.1 до 0.3 секунды")
-    for flag in ("reactions", "gaze", "idle_motion"):
+    for flag in ("reactions", "gaze", "idle_motion", "physics"):
         if type(avatar.get(flag, False)) is not bool:
             raise ValueError(flag + ": логическое значение")
+    for field in ("spring_gravity", "spring_stiffness"):
+        value = avatar.get(field, 1)
+        if type(value) not in (int, float) or not 0 <= value <= 2:
+            raise ValueError(field + ": от 0 до 2")
+    look = avatar.get("look", {})
+    if not isinstance(look, dict) or set(look) - {"hair", "clothing", "stockings", "outfit", "hairstyle", "light", "scene", "shapes", "pose"}:
+        raise ValueError("Неизвестная настройка внешности")
+    for field in ("hair", "clothing", "stockings"):
+        if field in look and (not isinstance(look[field], str) or not re.fullmatch(r"#[\da-fA-F]{6}", look[field])):
+            raise ValueError(field + ": цвет в формате #RRGGBB")
+    for field in ("outfit", "hairstyle"):
+        if field in look and (not isinstance(look[field], str) or not re.fullmatch(r"[\w. -]{1,48}", look[field])):
+            raise ValueError(field + ": неверное имя варианта")
+    if look.get("light", "model") not in ("model", "soft", "contrast") or look.get("scene", "transparent") not in ("transparent", "studio", "night", "sunset"):
+        raise ValueError("Неизвестный свет или фон персонажа")
+    if look.get("pose", "natural") not in ("natural", "attentive", "relaxed"):
+        raise ValueError("Неизвестная стойка персонажа")
+    shapes = look.get("shapes", {})
+    if not isinstance(shapes, dict) or len(shapes) > 32 or any(
+        not isinstance(name, str) or not re.fullmatch(r"[\w. -]{1,48}", name) or type(value) not in (int, float) or not 0 <= value <= 1
+        for name, value in shapes.items()
+    ):
+        raise ValueError("Проверьте параметры формы персонажа")
     accessories = avatar.get("accessories", [])
     if not isinstance(accessories, list) or len(accessories) > 8:
         raise ValueError("не больше 8 аксессуаров")

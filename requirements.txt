@@ -15,6 +15,8 @@ sentencepiece         # слово-обращение: разбор своего
 pycaw; sys_platform == "win32"
 comtypes; sys_platform == "win32"
 websocket-client      # OBS, VTube Studio
+icalendar==7.3.2        # Google Calendar, закрытая подписка iCal
+recurring-ical-events==3.8.2
 winrt-runtime; sys_platform == "win32"
 winrt-Windows.Media.Control; sys_platform == "win32"
 winrt-Windows.Foundation; sys_platform == "win32"
@@ -24,3 +26,5 @@ winrt-Windows.Media.Ocr; sys_platform == "win32"
 winrt-Windows.Graphics.Imaging; sys_platform == "win32"
 winrt-Windows.Globalization; sys_platform == "win32"
 winrt-Windows.Storage.Streams; sys_platform == "win32"
+qrcode==8.2
+pypng==0.20220715.0

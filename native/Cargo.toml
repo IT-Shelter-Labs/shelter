@@ -9,6 +9,7 @@ name = "jarvis_native"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+rustfft = "6.4.1"
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]

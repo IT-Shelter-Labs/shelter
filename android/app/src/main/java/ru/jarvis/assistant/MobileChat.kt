@@ -19,7 +19,7 @@ internal class MobileChat(context: Context) {
     val mode get() = prefs.getString("mode", if (base.isBlank()) "cloud" else "pc").orEmpty()
     val base get() = prefs.getString("pc", "").orEmpty()
     val token get() = vault.get("device")
-    val lan get() = prefs.getBoolean("lan", false)
+    val lan get() = prefs.getBoolean("pc_lan", prefs.getBoolean("lan", false))
     val speak get() = prefs.getBoolean("speak", true)
     val historyScope get() = mode + ":" + if (mode == "cloud") prefs.getString("cloud", "") + ":" + prefs.getString("model", "") else "device"
     val voiceLocale get() = prefs.getString("voice_locale", "ru-RU").orEmpty()
@@ -52,7 +52,7 @@ internal class MobileChat(context: Context) {
         messages.put(JSONObject().put("role", "user").put("content", question))
         return withContext(Dispatchers.IO) {
             val body = JSONObject().put("model", model).put("messages", messages).put("max_tokens", 512).put("stream", false)
-            cloud.json(address, "/chat/completions", key, body, lan)
+            cloud.json(address, "/chat/completions", key, body, prefs.getBoolean("lan", false))
                 .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
         }
     }

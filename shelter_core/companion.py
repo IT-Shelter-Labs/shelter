@@ -10,12 +10,15 @@
 from shelter_core.paths import ROOT_DIR
 
 import json
+import ipaddress
+import ssl
 import os
 import secrets
 import threading
 import time
 from shelter_core import assistant_store as store
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from shelter_core import companion_devices as devices
@@ -148,6 +151,20 @@ class CompanionServer:
     def enabled(self):
         return bool((self.config.get("companion") or {}).get("enabled"))
 
+    @staticmethod
+    def _volume(action=None):
+        from shelter_core import pc
+        if os.name == "nt":
+            import comtypes
+            comtypes.CoInitialize()
+        try:
+            if action is not None:
+                pc.set_volume(action)
+            return pc.get_volume()
+        finally:
+            if os.name == "nt":
+                comtypes.CoUninitialize()
+
     def start(self):
         if not self.enabled:
             return
@@ -161,6 +178,13 @@ class CompanionServer:
             def setup(self):
                 super().setup()
                 self.connection.settimeout(20)
+
+            def handle(self):
+                try:
+                    super().handle()
+                except ConnectionError:
+                    # Android may cancel polling when changing screens or stopping playback.
+                    pass
 
             def log_message(self, _format, *_args):
                 return
@@ -191,12 +215,48 @@ class CompanionServer:
                 if path == "/":
                     self._send(200, PAGE, "text/html; charset=utf-8")
                     return
-                if path not in ("/api/state", "/api/capabilities", "/api/audio"):
+                if path not in ("/api/state", "/api/capabilities", "/api/audio", "/api/desk", "/api/files", "/api/files/download"):
                     self._send(404, {"error": "not found"})
                     return
                 device = self._device()
                 if device is None:
                     self._send(401, {"error": "invalid token"})
+                    return
+                if path == "/api/desk":
+                    if not self._paired_phone(device):
+                        return
+                    from shelter_core import media, pc
+                    import psutil
+                    result = {"name": str(os.environ.get("COMPUTERNAME") or "Jarvis")[:80]}
+                    try:
+                        result.update(cpu=round(psutil.cpu_percent(interval=0.15)), ram=round(psutil.virtual_memory().percent))
+                    except (OSError, RuntimeError):
+                        pass
+                    try:
+                        result["volume"] = owner._volume()
+                    except Exception:
+                        pass  # No audio endpoint, headless host, or unavailable audio service.
+                    try:
+                        result["playing"] = media.now_playing()
+                    except Exception:
+                        result["playing"] = None
+                    self._send(200, result)
+                    return
+                if path in ("/api/files", "/api/files/download"):
+                    if not self._file_access(device):
+                        return
+                    from shelter_core import companion_files as files
+                    try:
+                        if path == "/api/files":
+                            self._send(200, {"files": files.outgoing(self._files_root()), "max_bytes": files.MAX_BYTES})
+                        else:
+                            file_id = parse_qs(urlparse(self.path).query).get("id", [""])[0]
+                            file, size = files.open_outgoing(self._files_root(), file_id)
+                            with file:
+                                self._send_file(file, size)
+                    except (OSError, ValueError):
+                        if not getattr(self, "_file_response_started", False):
+                            self._send(404, {"error": "Файл недоступен. Обновите список."})
                     return
                 if path == "/api/audio":
                     from shelter_core import remote_audio
@@ -211,7 +271,8 @@ class CompanionServer:
                     self._send(200, {
                         "protocol_version": PROTOCOL, "mode": "paired_pc", "inference": "host",
                         "features": ["pairing", "text_requests", "conversation_state", "scenarios", "task_results",
-                                     "interrupt", "idempotent_requests", "profiles", "audio_stream"],
+                                     "interrupt", "idempotent_requests", "profiles", "audio_stream", "pc_dashboard", "personal_services"]
+                                    + (["phone_files"] if (owner.config.get("companion") or {}).get("files_enabled") is True else []),
                         "limits": {"request_characters": 16000},
                         "authentication": "bearer", "state_endpoint": "/api/state",
                         "request_endpoint": "/api/ask", "run_endpoint": "/api/run", "cancel_endpoint": "/api/interrupt",
@@ -227,6 +288,38 @@ class CompanionServer:
                     "listening": LISTENING.is_set(), "speaking": SPEAKING.is_set(), "thinking": THINKING.is_set(),
                     **store.mobile_state(),
                 })
+
+            def _paired_phone(self, device):
+                if device.get("kind") == "phone" and device.get("id") != "legacy":
+                    return True
+                self._send(403, {"error": "Подключите телефон по одноразовому коду."})
+                return False
+
+            def _file_access(self, device):
+                if not self._paired_phone(device):
+                    return False
+                if (owner.config.get("companion") or {}).get("files_enabled") is True:
+                    return True
+                self._send(403, {"error": "Включите обмен файлами в настройках Jarvis на ПК."})
+                return False
+
+            def _files_root(self):
+                return Path(ROOT) / "data" / "phone-files"
+
+            def _send_file(self, file, size):
+                self._file_response_started = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                for _ in range((size + 65535) // 65536):
+                    chunk = file.read(min(size, 65536))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    size -= len(chunk)
 
             def _json(self):
                 length = int(self.headers.get("Content-Length", "0"))
@@ -250,12 +343,48 @@ class CompanionServer:
                     print(f">> COMPANION  //  подключено устройство {device_id}")
                     self._send(200, {"token": token, "device": device_id})
                     return
-                if path not in ("/api/run", "/api/ask", "/api/interrupt"):
+                if path not in ("/api/run", "/api/ask", "/api/interrupt", "/api/desk", "/api/files/upload", "/api/personal"):
                     self._send(404, {"error": "not found"})
                     return
                 device = self._device()
                 if device is None:
                     self._send(401, {"error": "invalid token"})
+                    return
+                if path == "/api/personal":
+                    if not self._paired_phone(device):
+                        return
+                    # A TLS terminator on this same machine may connect via loopback.
+                    # Never trust X-Forwarded-Proto supplied directly by LAN clients.
+                    if not (isinstance(self.connection, ssl.SSLSocket)
+                            or ipaddress.ip_address(self.client_address[0]).is_loopback):
+                        self._send(403, {"error": "Для почты и календаря на телефоне подключитесь к Shelter по HTTPS."})
+                        return
+                    from shelter_core import personal_services
+                    try:
+                        self._send(200, personal_services.dispatch(owner.config, self._json(), phone=True))
+                    except PermissionError as error:
+                        self._send(403, {"error": str(error)})
+                    except (ValueError, TypeError, RuntimeError) as error:
+                        self._send(400, {"error": str(error)})
+                    return
+                if path == "/api/files/upload":
+                    if not self._file_access(device):
+                        return
+                    from shelter_core import companion_files as files
+                    try:
+                        name = files.from_header(self.headers.get("X-Shelter-Filename"))
+                        length = int(self.headers.get("Content-Length", "-1"))
+                        if self.headers.get("Transfer-Encoding"):
+                            raise ValueError("Unsupported transfer encoding")
+                        result = files.receive(self._files_root(), name, length, self.rfile)
+                    except ValueError as error:
+                        self._send(400, {"error": str(error)})
+                    except OSError:
+                        self._send(503, {"error": "Не удалось записать файл в папку приёма на ПК."})
+                    else:
+                        self._send(201, result)
+                    return
+                if path == "/api/desk" and not self._paired_phone(device):
                     return
                 try:
                     data = self._json()
@@ -266,10 +395,32 @@ class CompanionServer:
                 self._send(202, {**result, "repeated": repeated})
 
             def _perform(self, path, data, device_id=""):
+                if path == "/api/desk":
+                    from shelter_core import media, pc
+                    action = data.get("action")
+                    if action == "volume":
+                        level = data.get("volume")
+                        if type(level) is not int or not 0 <= level <= 100:
+                            raise ValueError("Громкость должна быть от 0 до 100.")
+                        try:
+                            return {"volume": owner._volume(level), "ok": True}
+                        except Exception:
+                            return {"ok": False}
+                    source = data.get("source")
+                    if action not in ("play", "pause", "previous", "next") or not isinstance(source, str) or not 0 < len(source) <= 512:
+                        raise ValueError("Неизвестная команда плеера.")
+                    try:
+                        current = media.now_playing()
+                        return {"ok": bool(current and current.get("source") == source and media.control(action, source))}
+                    except Exception:
+                        return {"ok": False}
                 if path == "/api/ask":
                     text = data.get("text", "")
                     if not isinstance(text, str) or not text.strip() or len(text) > 16000:
                         raise ValueError("нужен текст до 16000 знаков")
+                    from shelter_core import personal_services
+                    if personal_services.command(text):
+                        raise ValueError("Откройте «Почта и календарь» в Android-приложении Shelter.")
                     request = {"text": text.strip(), "session_id": store.session_for()}
                     if data.get("audio"):
                         from shelter_core import remote_audio
@@ -303,7 +454,6 @@ class CompanionServer:
         self.server = ThreadingHTTPServer((host, port), Handler)
         tls = cfg.get("tls") or {}
         if tls.get("cert") or tls.get("key"):
-            import ssl
             try:
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 context.minimum_version = ssl.TLSVersion.TLSv1_2

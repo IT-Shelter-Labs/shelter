@@ -18,6 +18,9 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
   let connection;
   let giveLog;
   let givePlanks;
+  let giveSteak;
+  const steaks = new Map();
+  let steakDropped = 0;
   let teleportAllowed = false, craftAllowed = true, pickedLogs = 0, planks = 0, teleports = 0, dugLogs = 0;
   let modeAllowed = false;
   let logName = 'oak_log', boardName = 'oak_planks';
@@ -38,7 +41,7 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
     if (version === '1.21.5') {
       const Item = require('prismarine-item')(version);
       const stack = (name, count) => Item.toNotch(count ? new Item(mc.itemsByName[name].id, count) : null);
-      let stateId = 0, cursor = '', inGrid = false, dropping = 0;
+      let stateId = 0, cursor = '', inGrid = false, dropping = 0, carriedSteaks = 0;
       const slot = (index, item) => client.write('set_slot', { windowId: 0, stateId: ++stateId, slot: index, item });
       giveLog = (name = 'oak_log') => { logName = name; giveBoardsName(); slot(9, stack(logName, ++pickedLogs)); };
       const giveBoardsName = () => { boardName = logName.startsWith('spruce') ? 'spruce_planks' : 'oak_planks'; };
@@ -46,6 +49,14 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
         planks = 4;
         cursor = '';
         slot(10, stack(boardName, planks));
+      };
+      giveSteak = total => {
+        for (let index = 11; total > 0; index++) {
+          const count = Math.min(64, total);
+          steaks.set(index, count);
+          slot(index, stack('cooked_beef', count));
+          total -= count;
+        }
       };
       const feedback = (translation, args = []) => client.write('system_chat',
         { content: comp({ translate: string(translation), ...(args.length ? { with: list(args.map(string)) } : {}) }), isActionBar: false });
@@ -67,6 +78,7 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
           const items = Array.from({ length: 46 }, () => Item.toNotch(null));
           items[9] = stack(logName, pickedLogs);
           items[10] = stack(boardName, planks);
+          for (const [index, count] of steaks) items[index] = stack('cooked_beef', count);
           client.write('window_items', { windowId: 0, stateId: ++stateId, items, carriedItem: Item.toNotch(null) });
         } else if (click.slot === 9 && pickedLogs && !cursor) {
           pickedLogs--;
@@ -85,6 +97,21 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
           dropping = planks;
           planks = 0;
           cursor = 'drop';
+        } else if (steaks.has(click.slot) && !cursor) {
+          carriedSteaks = steaks.get(click.slot);
+          steaks.delete(click.slot);
+          cursor = 'steak';
+        } else if (click.slot === -999 && cursor === 'steak') {
+          const count = click.mouseButton === 0 ? carriedSteaks : 1;
+          steakDropped += count;
+          carriedSteaks -= count;
+          if (!carriedSteaks) cursor = '';
+        } else if (click.slot >= 9 && cursor === 'steak') {
+          const current = steaks.get(click.slot) || 0;
+          const moved = Math.min(carriedSteaks, 64 - current);
+          steaks.set(click.slot, current + moved);
+          carriedSteaks -= moved;
+          if (!carriedSteaks) cursor = '';
         } else if (click.slot === -999 && cursor === 'drop') {
           dropping -= click.mouseButton === 0 ? dropping : 1;
           if (!dropping) cursor = '';
@@ -240,6 +267,22 @@ for (const version of ['1.20.4', '1.21.5', '1.21.11']) test(`Java ${version}: co
     const anyBoards = await wait(item => item.event === 'job' && item.id === 80);
     assert.deepEqual(anyBoards.result, { count: 4, item: 'spruce_planks' });
     assert.equal(pickedLogs, 0);
+    giveSteak(500);
+    for (let index = 0; index < 10; index++) {
+      send({ id: 90 + index, op: 'status' });
+      if ((await wait(item => item.id === 90 + index)).result.items.some(([name, count]) => name === 'cooked_beef' && count === 500)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    send({ id: 100, op: 'give', item: 'cooked_beef', count: 349 });
+    const transferred = await wait(item => item.event === 'job' && item.id === 100);
+    assert.deepEqual(transferred.result, { count: 349, item: 'cooked_beef' }, JSON.stringify(transferred));
+    assert.equal(steakDropped, 349);
+    send({ id: 101, op: 'deliver', item: 'cooked_beef', count: 200 });
+    assert.equal((await wait(item => item.event === 'job' && item.id === 101)).result, 'not_enough');
+    assert.equal(steakDropped, 349);
+    send({ id: 102, op: 'give_stock', item: 'cooked_beef', count: 151 });
+    assert.deepEqual((await wait(item => item.event === 'job' && item.id === 102)).result, { count: 151, item: 'cooked_beef' });
+    assert.equal(steakDropped, 500);
     send({ id: 54, op: 'set_mode', mode: 'creative' });
     assert.equal((await wait(item => item.event === 'job' && item.id === 54)).result, 'mode_denied');
     modeAllowed = true;

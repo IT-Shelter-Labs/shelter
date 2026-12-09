@@ -1,7 +1,7 @@
 {
   "name": "jarvis",
   "private": true,
-  "version": "0.1.0-alpha.10",
+  "version": "0.1.0-alpha.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,8 +12,8 @@
     "test:navigation": "node --experimental-strip-types --test tests/navigation.test.mjs",
     "test:i18n": "node --experimental-strip-types --test tests/i18n.test.mjs",
     "tauri": "tauri",
-    "desktop:build": "python ../tools/build_native.py && tauri build --no-bundle --features custom-protocol",
-    "desktop:bundle": "python ../tools/build_native.py && tauri build --features custom-protocol"
+    "desktop:build": "python ../tools/build_native.py && tauri build --no-bundle --features custom-protocol && python ../tools/build_native.py --publish-desktop",
+    "desktop:bundle": "python ../tools/build_native.py && tauri build --features custom-protocol && python ../tools/build_native.py --publish-desktop"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",

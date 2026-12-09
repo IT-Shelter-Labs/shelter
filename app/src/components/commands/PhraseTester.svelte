@@ -6,7 +6,14 @@
   import { app, navigate } from "../../lib/store.svelte";
   import { api, type Explain, type Scenario } from "../../lib/api";
 
-  let { draft = null, compact = false }: { draft?: Scenario | null; compact?: boolean } = $props();
+  let { draft = null, compact = false, localOnly = false }: { draft?: Scenario | null; compact?: boolean; localOnly?: boolean } = $props();
+  let input: HTMLInputElement;
+  export function selectPhrase(next: string) {
+    phrase = next;
+    result = null;
+    error = "";
+    input?.focus();
+  }
   let phrase = $state("");
   let result = $state<Explain | null>(null);
   let busy = $state(false);
@@ -14,28 +21,36 @@
   let error = $state("");
 
   async function check() {
-    if (!phrase.trim()) return;
+    const submitted = phrase.trim();
+    if (!submitted || busy || !app.status) return;
     busy = true;
     error = "";
-    try { result = await api.scenarioOp<Explain>({ op: "test", phrase, semantic, draft: draft ? $state.snapshot(draft) : null }); }
-    catch (e) { error = String(e); result = null; }
+    result = null;
+    try {
+      const preview = await api.scenarioOp<Explain>({ op: "test", phrase: submitted, semantic: !localOnly && semantic, draft: draft ? $state.snapshot(draft) : null });
+      if (phrase.trim() === submitted) result = preview;
+    }
+    catch (e) { if (phrase.trim() === submitted) error = String(e); }
     finally { busy = false; }
   }
   const icons: Record<string, any> = { scenario: Workflow, builtin: Play, llm: Bot, semantic: Bot, stop: Square, persona: UserRound, wake: Ear };
-  const tone: Record<string, string> = { scenario: "ok", builtin: "ok", llm: "", stop: "warn", persona: "", wake: "", none: "bad", empty: "" };
+  const tone: Record<string, string> = { scenario: "ok", builtin: "ok", llm: "", stop: "warn", persona: "", wake: "", none: "bad", blocked: "warn", empty: "" };
 </script>
 
 <div class="tester" class:compact>
   <form onsubmit={(e) => { e.preventDefault(); check(); }}>
     <label class="input">
       <MessageSquareText size={16} />
-      <input bind:value={phrase} placeholder={uiText(draft ? "Проверьте фразу на этом черновике" : "Что произойдёт, если сказать… например «закрой телеграм»")} aria-label={uiText("Фраза для проверки")} />
+      <input bind:this={input} bind:value={phrase} oninput={() => { result = null; error = ""; }} maxlength={1000} placeholder={uiText(draft ? "Проверьте фразу на этом черновике" : "Что произойдёт, если сказать… например «закрой телеграм»")} aria-label={uiText("Фраза для проверки")} />
     </label>
     <button class="btn" disabled={busy || !phrase.trim() || !app.status} title={uiText(app.status ? "Ничего не выполняется — только проверка" : "Включите Джарвиса")}>{uiText("Проверить")}</button>
   </form>
+  {#if localOnly && !app.status}<p class="dim small">{uiText("Запустите Джарвиса, чтобы проверить фразу.")}</p>{/if}
+  {#if !localOnly}
   <label class="semantic small"><input type="checkbox" bind:checked={semantic} disabled={busy} />{uiText(" Проверить смысл нейросетью: мышь, клавиши, диктовка")}</label>
   {#if semantic}<p class="dim small">{uiText("Запрос к выбранной модели выполняется только кнопкой «Проверить». Если подключено облако, фраза будет передана ему.")}</p>{/if}
-  {#if error}<div class="notice bad"><CircleAlert size={15} /> {uiText(error)}</div>{/if}
+  {/if}
+  {#if error}<div class="notice bad" role="alert"><CircleAlert size={15} /> {uiText(error)}</div>{/if}
   {#if result}
     {@const Icon = icons[result.route] ?? Bot}
     <div class="result notice {tone[result.route] ?? ''} fade-in" role="status">
@@ -44,7 +59,7 @@
         <b>{uiText(result.title)}</b>
         {#if result.match}<span class="badge plain">{uiText(result.match)}</span>{/if}
         {#if result.detail}<p>{uiText(result.detail)}</p>{/if}
-        {#if result.calls.length}<p class="mono small">{uiText(result.calls.map((c) => `${c.text}: ${c.arg}`).join(" · "))}</p>{/if}
+        {#if result.calls.length}<p class="mono small">{uiText(result.calls.map((c) => `${uiText(c.text || c.tool)}${c.arg ? ": " + c.arg : ""}`).join(" · "))}</p>{/if}
         {#if result.plan?.length}
           <ol class="plan">{#each result.plan.filter((l) => !l.group) as line}<li style="margin-left:{line.depth * 14}px" class:off={line.off}>{uiText(line.text)}{#if line.note} <span class="badge warn">{uiText(line.note)}</span>{/if}</li>{/each}</ol>
         {/if}
@@ -81,6 +96,7 @@
   }
   .input input {
     flex: 1;
+    min-width: 0;
     border: none;
     background: transparent;
     box-shadow: none !important;

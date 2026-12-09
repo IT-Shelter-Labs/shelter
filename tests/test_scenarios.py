@@ -316,6 +316,27 @@ class PhraseCheck(Sandbox):
         self.assertEqual(result["calls"][0]["arg"], "close | телеграм")
         self.assertIn("а не Джарвиса", result["detail"])
 
+    def test_local_preview_checks_permissions_without_executing_or_querying_ai(self):
+        from shelter_core import scenario_api
+        config = {**self.config, "llm": {"enabled": True, "tools": []}}
+        with patch("shelter_core.main.run_tool", side_effect=AssertionError("preview must not execute")), \
+             patch("shelter_core.desktop_intent.classify", side_effect=AssertionError("no model for local preview")):
+            blocked = scenario_api.dispatch({"op": "test", "phrase": "продолжи видео", "semantic": False}, config, None)
+            self.assertEqual(blocked["route"], "blocked")
+            self.assertEqual(blocked["calls"][0]["tool"], "media")
+            enabled = scenario_api.dispatch({"op": "test", "phrase": "продолжи видео"}, self.config, None)
+            self.assertEqual(enabled["route"], "builtin")
+            self.assertEqual(enabled["calls"][0]["arg"], "play")
+
+    def test_integration_preview_only_recognizes_without_connecting(self):
+        with patch("shelter_core.obs.act", side_effect=AssertionError("no OBS calls")), \
+             patch("shelter_core.discord_link.set_audio", side_effect=AssertionError("no Discord calls")):
+            obs = self.explain("сохрани момент в OBS")
+            discord = self.explain("выключи микрофон в дискорде")
+        self.assertEqual((obs["route"], obs["title"]), ("builtin", "Распознана команда OBS"))
+        self.assertEqual((discord["route"], discord["title"]), ("builtin", "Распознана команда Discord"))
+        self.assertIn("не проверяются", obs["detail"])
+
     def test_how_are_you_is_a_reply_not_a_summary(self):
         result = self.explain("как дела")
         self.assertEqual(result["route"], "builtin")

@@ -20,7 +20,7 @@ from shelter_core import bus
 
 LIMIT = 300
 POLL = 0.4
-IGNORED = {"jarvis", "jarvis-hud", "explorer", "searchhost", "shellexperiencehost", "startmenuexperiencehost",
+IGNORED = {"jarvis", "jarvis-hud", "shelter", "explorer", "searchhost", "shellexperiencehost", "startmenuexperiencehost",
            "applicationframehost", "textinputhost", "lockapp", "systemsettings"}
 
 _lock = threading.Lock()

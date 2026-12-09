@@ -8,9 +8,13 @@ import android.app.NotificationManager
 import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -38,9 +42,11 @@ class WakeService : Service() {
         private const val STOP = "ru.jarvis.assistant.STOP_WAKE"
         const val SHOW_COMPANION = "ru.jarvis.assistant.SHOW_COMPANION"
         const val CONTINUOUS = "ru.jarvis.assistant.CONTINUOUS"
+        const val SCREEN_COMPANION = "ru.jarvis.assistant.SCREEN_COMPANION"
         const val WAITING = "Жду «Слушай, помощник»"
         const val WAITING_EN = "Жду «Jarvis»"
         const val HANDS_FREE = "Непрерывное управление включено"
+        private const val MICROPHONE_LOCKED = "Микрофон на паузе, пока экран заблокирован."
         private const val STOP_GRAMMAR = """["стоп","останови управление","выключи непрерывное управление","[unk]"]"""
         private val mutableStatus = MutableStateFlow("")
         val status = mutableStatus.asStateFlow()
@@ -48,6 +54,7 @@ class WakeService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val chat by lazy { MobileChat(applicationContext) }
+    private val personal by lazy { MobilePersonal(applicationContext, chat) }
     private val db by lazy { History(applicationContext) }
     private val commands by lazy { MobileCommands(db) }
     private val labels by lazy { MobileLabels(applicationContext) }
@@ -59,23 +66,59 @@ class WakeService : Service() {
     @Volatile private var startContinuous = false
     @Volatile private var ordinaryWake = false
     private val handsFree = MutableStateFlow(false)
+    private val screenCompanion = MutableStateFlow(false)
     private var deferredLaunch = false
     @Volatile private var record: AudioRecord? = null
     private var tts: TextToSpeech? = null
     private val ttsReady = CompletableDeferred<Boolean>()
+    private var screenReceiverRegistered = false
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> overlay.hide()
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> overlay.refreshScreenState()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay.adaptToScreen()
+    }
+
     override fun onCreate() {
         super.onCreate()
+        screenReceiverRegistered = runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(screenReceiver, filter)
+        }.isSuccess
         scope.launch {
-            combine(status, CompanionOverlay.activityVisible, handsFree) { message, _, active -> message to active }.collect { (message, active) ->
+            while (isActive) {
+                personal.pollNotices()
+                delay(60_000)
+            }
+        }
+        scope.launch {
+            combine(status, CompanionOverlay.activityVisible, handsFree, screenCompanion) { message, _, active, persistent ->
+                Triple(message, active, persistent)
+            }.collect { (message, active, persistent) ->
                 overlay.update(when (message) {
                     "Скажите просьбу" -> "Слушаю"
                     "Обрабатываю просьбу…" -> "Готовлю ответ"
                     "Озвучиваю ответ…" -> "Отвечаю"
                     HANDS_FREE -> "Управляю приложениями"
-                    else -> if (active) "Управляю приложениями" else null
+                    else -> when {
+                        active -> "Управляю приложениями"
+                        persistent && message in setOf(WAITING, WAITING_EN) -> "Жду голосового вызова"
+                        else -> null
+                    }
                 })
             }
         }
@@ -85,6 +128,10 @@ class WakeService : Service() {
         if (intent?.action == STOP || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == SCREEN_COMPANION) {
+            screenCompanion.value = true
+            overlay.showAgain()
         }
         if (intent?.action == CONTINUOUS) startContinuous = true else ordinaryWake = true
         if (listening?.isActive == true) return START_NOT_STICKY
@@ -109,7 +156,7 @@ class WakeService : Service() {
         }
         listening = scope.launch {
             try {
-                withTimeoutOrNull(30 * 60 * 1000L) { capture(modelPath.absolutePath, language) }
+                capture(modelPath.absolutePath, language)
             } catch (_: CancellationException) {
                 throw CancellationException()
             } catch (_: Exception) {
@@ -170,6 +217,9 @@ class WakeService : Service() {
                         var continuousUntil = 0L
                         var continuousEnd = 0L
                         var nextLockCheck = 0L
+                        var pausedForLock = false
+                        fun unlocked() = power.isInteractive && !keyguard.isKeyguardLocked
+                        val sessionEnd = SystemClock.elapsedRealtime() + 30 * 60 * 1000L
                         var stopCandidate = false
                         fun beginContinuous(now: Long) {
                             val changingGrammar = continuousUntil == 0L
@@ -185,14 +235,36 @@ class WakeService : Service() {
                         }
                         while (isActive) {
                             val now = SystemClock.elapsedRealtime()
+                            if (!screenCompanion.value && now >= sessionEnd) return@withContext
+                            if (now >= nextLockCheck) {
+                                nextLockCheck = now + 1000L
+                                if (!unlocked()) {
+                                    if ((continuousUntil != 0L || startContinuous) && !ordinaryWake) return@withContext
+                                    continuousUntil = 0L
+                                    startContinuous = false
+                                    handsFree.value = false
+                                    deadline = 0L
+                                    if (!pausedForLock) {
+                                        microphone.stop()
+                                        wake.reset()
+                                        if (russian) wake.setGrammar(callGrammar)
+                                        speech.reset()
+                                        pausedForLock = true
+                                        report(MICROPHONE_LOCKED)
+                                    }
+                                } else if (pausedForLock) {
+                                    ensureActive()
+                                    microphone.startRecording()
+                                    pausedForLock = false
+                                    report(waiting)
+                                }
+                            }
+                            if (pausedForLock) { delay(120); continue }
                             if (startContinuous) {
                                 startContinuous = false
                                 beginContinuous(now)
                             }
-                            val locked = continuousUntil != 0L && now >= nextLockCheck &&
-                                (!power.isInteractive || keyguard.isKeyguardLocked)
-                            if (now >= nextLockCheck) nextLockCheck = now + 1000L
-                            if (continuousUntil != 0L && (now >= minOf(continuousUntil, continuousEnd) || locked)) {
+                            if (continuousUntil != 0L && now >= minOf(continuousUntil, continuousEnd)) {
                                 continuousUntil = 0L
                                 handsFree.value = false
                                 if (!ordinaryWake) return@withContext
@@ -253,6 +325,8 @@ class WakeService : Service() {
                                     }
                                     if (continuousUntil != 0L && device == null) continue
                                     if (continuousUntil != 0L) continuousUntil = now + 120_000L
+                                    // The display can lock between the periodic check and an utterance.
+                                    if (!unlocked()) { nextLockCheck = 0L; continue }
                                     var paused = false
                                     try {
                                         if (device != null) {
@@ -282,9 +356,18 @@ class WakeService : Service() {
                                         if (paused) {
                                             wake.reset()
                                             speech.reset()
-                                            microphone.startRecording()
+                                            if (unlocked()) microphone.startRecording()
+                                            else {
+                                                if ((continuousUntil != 0L || startContinuous) && !ordinaryWake) return@withContext
+                                                continuousUntil = 0L
+                                                startContinuous = false
+                                                handsFree.value = false
+                                                if (russian) wake.setGrammar(callGrammar)
+                                                pausedForLock = true
+                                                report(MICROPHONE_LOCKED)
+                                            }
                                         }
-                                        report(if (continuousUntil != 0L) HANDS_FREE else waiting)
+                                        if (!pausedForLock) report(if (continuousUntil != 0L) HANDS_FREE else waiting)
                                     }
                                 }
                             }
@@ -322,6 +405,17 @@ class WakeService : Service() {
         val historyScope = chat.historyScope
         report("Обрабатываю просьбу…")
         try {
+            val personalOp = MobilePersonal.command(question)
+            if (personalOp != null) {
+                val reply = if (getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+                    labels.text("Разблокируйте телефон и повторите команду.")
+                } else personal.answer(personalOp)
+                if (chat.speak && reply.isNotBlank()) {
+                    report("Озвучиваю ответ…")
+                    readReply(reply)
+                }
+                return
+            }
             if (mode == "pc") {
                 val base = chat.base
                 val token = chat.token
@@ -374,6 +468,10 @@ class WakeService : Service() {
     override fun onDestroy() {
         val previous = listening
         scope.cancel()
+        if (screenReceiverRegistered) {
+            screenReceiverRegistered = false
+            runCatching { unregisterReceiver(screenReceiver) }
+        }
         overlay.hide()
         chat.cancel()
         pc.cancel()

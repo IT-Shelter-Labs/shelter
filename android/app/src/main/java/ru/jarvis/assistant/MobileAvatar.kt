@@ -18,18 +18,85 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+internal data class CatalogAvatar(val id: String, val name: String, val author: String, val url: String,
+                                  val bytes: Long, val sha256: String, val fps: Int)
 
 internal class MobileAvatar(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     val imported = File(app.filesDir, "avatars/selected.vrm")
+    val catalog: List<CatalogAvatar> by lazy {
+        val document = app.assets.open("avatar_catalog.json").bufferedReader().use { JSONObject(it.readText()) }
+        val models = document.getJSONArray("models")
+        List(models.length()) { index ->
+            val entry = models.getJSONObject(index)
+            CatalogAvatar(entry.getString("id"), entry.getString("name"), entry.getString("author"),
+                document.getString("base") + entry.getString("asset"), entry.getLong("bytes"),
+                entry.getString("sha256"), entry.getInt("fps"))
+        }
+    }
     val selected: String get() = prefs.getString("mobile_avatar", "yuki")
-        ?.takeIf { it == "yuki" || it == "manju" || it == "imported" && imported.isFile } ?: "yuki"
-    val name: String get() = when (selected) { "manju" -> "Мандзю"; "imported" -> "Свой персонаж"; else -> "Юки" }
+        ?.takeIf { it == "yuki" || it == "manju" || modelFile(it)?.isFile == true } ?: "yuki"
+    val name: String get() = when (val id = selected) {
+        "manju" -> "Мандзю"
+        "imported" -> "Свой персонаж"
+        else -> catalog.firstOrNull { it.id == id }?.name ?: "Юки"
+    }
+    val fps: Int get() = catalog.firstOrNull { it.id == selected }?.fps ?: 30
     val animations: Boolean get() = prefs.getBoolean("mobile_avatar_motion", true)
+    val physics: Boolean get() = prefs.getBoolean("mobile_avatar_physics", true)
     fun select(id: String) { prefs.edit().putString("mobile_avatar", id).apply() }
+
+    fun modelFile(id: String): File? = when {
+        id == "imported" -> imported
+        catalog.any { it.id == id } -> File(imported.parentFile, "$id.vrm")
+        else -> null
+    }
+
+    fun download(model: CatalogAvatar, progress: (Long) -> Unit) {
+        val destination = requireNotNull(modelFile(model.id))
+        val directory = requireNotNull(destination.parentFile)
+        check(directory.isDirectory || directory.mkdirs())
+        require(directory.usableSpace >= model.bytes) { "Недостаточно места для VRM." }
+        val part = File.createTempFile("catalog-", ".part", directory)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val connection = URL(model.url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 15_000
+            connection.setRequestProperty("User-Agent", "Shelter Avatar Catalog")
+            require(connection.responseCode == 200) { "Не удалось скачать VRM (HTTP ${connection.responseCode})." }
+            connection.inputStream.use { input -> part.outputStream().use { output ->
+                val chunk = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    val size = input.read(chunk)
+                    if (size < 0) break
+                    total += size
+                    require(total <= model.bytes) { "Размер VRM превышает размер в каталоге." }
+                    digest.update(chunk, 0, size)
+                    output.write(chunk, 0, size)
+                    progress(total)
+                }
+                require(total == model.bytes) { "Файл VRM скачан не полностью." }
+            } }
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            require(sha256 == model.sha256) { "Контрольная сумма VRM не совпадает с каталогом." }
+            validate(part)
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            Files.move(part.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            connection.disconnect()
+            part.delete()
+        }
+    }
 
     fun import(uri: Uri) {
         require(uri.scheme == "content") { "Выберите локальный файл VRM." }
@@ -75,19 +142,37 @@ internal class MobileAvatar(context: Context) {
     }
 }
 
-internal class MobileAvatarView(context: Context, private val model: MobileAvatar, private val allowTurn: Boolean = true) : FrameLayout(context) {
+internal class MobileAvatarView(
+    context: Context, private val model: MobileAvatar, private val allowTurn: Boolean = true,
+    private val fullFrame: Boolean = !allowTurn, private val moveInStage: Boolean = false,
+    private val overlay: Boolean = false,
+) : FrameLayout(context) {
     private var web: WebView? = null
     private var phase = "idle"
+    private var facing = 0
     private var ready = false
     private var rendering: Boolean? = null
     private var polls = 0
-    private val fallback: View = if (model.selected == "imported") TextView(context).apply {
+    private var dragListener: View.OnTouchListener? = null
+    private var travelX = 0f
+    private var travelY = 0f
+    private var travelScheduled = false
+    private var pendingMotion: String? = null
+    private val sendTravel = Runnable {
+        travelScheduled = false
+        web?.evaluateJavascript("window.shelterDisplace?.($travelX,$travelY)", null)
+        travelX = 0f
+        travelY = 0f
+    }
+    private val selected = model.selected
+    private val localModel = model.modelFile(selected)
+    private val fallback: View = if (localModel != null) TextView(context).apply {
         text = MobileLabels(context).text("Загружаю 3D…")
         setTextColor(Color.WHITE)
         gravity = android.view.Gravity.CENTER
     } else ImageView(context).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
-        val asset = "mobile-portraits/" + model.selected + ".png"
+        val asset = "mobile-portraits/$selected.png"
         runCatching { context.assets.open(asset).use { setImageDrawable(Drawable.createFromStream(it, asset)) } }
     }
     private val probe = Runnable { checkRenderer() }
@@ -96,6 +181,13 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
     init {
         contentDescription = MobileLabels(context).text(model.name)
         addView(fallback, LayoutParams(-1, -1))
+    }
+
+    fun dragWith(listener: View.OnTouchListener) {
+        dragListener = listener
+        setOnTouchListener(listener)
+        fallback.setOnTouchListener(listener)
+        web?.setOnTouchListener(listener)
     }
 
     override fun onAttachedToWindow() {
@@ -109,7 +201,8 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
         view.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         view.isVerticalScrollBarEnabled = false
         view.isHorizontalScrollBarEnabled = false
-        if (!allowTurn) view.setOnTouchListener { _, _ -> true }
+        dragListener?.let(view::setOnTouchListener)
+        if (!allowTurn && dragListener == null) view.setOnTouchListener { _, _ -> true }
         view.settings.apply {
             javaScriptEnabled = true
             allowFileAccess = false
@@ -125,8 +218,8 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
                 if (url.scheme != "https" || url.host != "avatar.shelter.invalid" || url.port != -1 || request.method != "GET") return denied()
                 val parts = url.pathSegments
                 if (parts.any { it == "." || it == ".." || '\\' in it || '/' in it }) return denied()
-                if (parts == listOf("personal", "avatar.vrm") && model.selected == "imported") {
-                    return runCatching { WebResourceResponse("model/gltf-binary", null, model.imported.inputStream()) }.getOrElse { denied() }
+                if (parts == listOf("personal", "avatar.vrm") && localModel != null) {
+                    return runCatching { WebResourceResponse("model/gltf-binary", null, localModel.inputStream()) }.getOrElse { denied() }
                 }
                 if (parts.firstOrNull() != "mobile-avatar" || parts.size !in 2..3) return denied()
                 val mime = when (parts.last().substringAfterLast('.')) {
@@ -138,18 +231,16 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
                 }.getOrElse { denied() }
             }
 
-            override fun onPageFinished(view: WebView, url: String) {
-                if (web === view) post(probe)
-            }
-
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (web === view) showFallback()
                 return true
             }
         }
         addView(view, 0, LayoutParams(-1, -1))
-        view.loadUrl("https://avatar.shelter.invalid/mobile-avatar/index.html?model=" + model.selected +
-            "&frame=" + if (allowTurn) "portrait" else "full")
+        val frame = if (fullFrame) "full" else "portrait"
+        val viewerModel = if (localModel != null) "imported" else selected
+        view.loadUrl("https://avatar.shelter.invalid/mobile-avatar/index.html?model=$viewerModel&frame=$frame&move=$moveInStage&overlay=$overlay&fps=${model.fps}&physics=${model.physics}")
+        postDelayed(probe, 300)
     }
 
     private fun denied() = WebResourceResponse("text/plain", "UTF-8", 404, "Unavailable", emptyMap(), ByteArrayInputStream(byteArrayOf()))
@@ -163,6 +254,7 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
                 fallback.visibility = View.GONE
                 updatePhase()
                 syncVisibility()
+                pendingMotion?.let(::motion)
             } else if (result == "-1" || ++polls >= 40) {
                 showFallback()
             } else postDelayed(probe, 300)
@@ -175,15 +267,35 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
         if (fallback is TextView) fallback.text = MobileLabels(context).text("3D недоступно")
     }
 
-    fun render(newPhase: String) {
-        if (phase != newPhase) {
+    fun render(newPhase: String, direction: Int = 0) {
+        if (phase != newPhase || facing != direction) {
             phase = newPhase
+            facing = direction
             updatePhase()
         }
     }
 
+    fun wave(x: Float? = null, y: Float? = null) {
+        if (ready) web?.evaluateJavascript("window.shelterWave?.(${x ?: "undefined"},${y ?: "undefined"})", null)
+    }
+
+    fun motion(id: String) {
+        pendingMotion = if (ready) null else id
+        if (ready) web?.evaluateJavascript("window.shelterMotion?.(" + JSONObject.quote(id) + ")", null)
+    }
+
+    fun displace(dx: Int, dy: Int) {
+        if (!ready || height <= 0 || !model.physics || !model.animations || !ValueAnimator.areAnimatorsEnabled()) return
+        if (!travelScheduled) {
+            travelScheduled = true
+            postDelayed(sendTravel, 32)
+        }
+        travelX += dx.toFloat() / height
+        travelY += dy.toFloat() / height
+    }
+
     private fun updatePhase() {
-        if (ready) web?.evaluateJavascript("window.shelterPhase?.(" + JSONObject.quote(phase) + ")", null)
+        if (ready) web?.evaluateJavascript("window.shelterPhase?.(" + JSONObject.quote(phase) + ",$facing)", null)
     }
 
     private fun syncVisibility() {
@@ -208,6 +320,11 @@ internal class MobileAvatarView(context: Context, private val model: MobileAvata
 
     private fun destroyWeb() {
         removeCallbacks(probe)
+        removeCallbacks(sendTravel)
+        travelScheduled = false
+        pendingMotion = null
+        travelX = 0f
+        travelY = 0f
         ready = false
         rendering = null
         polls = 0

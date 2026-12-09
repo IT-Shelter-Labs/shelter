@@ -126,7 +126,7 @@ mod root_tests {
     fn debug_build_and_bin_entry_point_share_the_same_project() {
         let tree = Tree::new(); tree.project();
         assert_eq!(tree.resolve("app/src-tauri/target/debug/Jarvis.exe"), tree.0);
-        assert_eq!(tree.resolve("bin/jarvis.exe"), tree.0);
+        assert_eq!(tree.resolve("bin/Shelter.exe"), tree.0);
     }
     #[test]
     fn fresh_public_checkout_works_without_a_private_config() {

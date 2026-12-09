@@ -315,7 +315,7 @@ WORKERS = {}
 
 
 def _resume_dialogue():
-    if WORKERS.get("microphone", {}).get("state") in ("error", "failed"):
+    if voice.HOTKEY_GUARD.is_set() or WORKERS.get("microphone", {}).get("state") in ("error", "failed"):
         return
     LISTENING.set()
     voice.RESUME.set()
@@ -400,8 +400,8 @@ def _run_tool(config, name, arg, confirmed=False):
         if operation == "craft" and (job := result.get("job")):
             return "say", f"Factorio: задача {job['recipe']} поставлена. Выполнено {job['done']} из {job['total']}."
         if operation == "stop":
-            return "say", ("Запуск новых рецептов остановлен." if (result.get("job") or {}).get("state") == "stopped"
-                           else "Активной задачи Factorio нет.")
+            from shelter_core import game_assist
+            return "say", game_assist.factorio_stop_message(result)
         if operation == "build":
             return "say", f"Factorio разместила {result['placed']} строительных призраков из {result['total']}."
         if operation == "research":
@@ -440,6 +440,10 @@ def _run_tool(config, name, arg, confirmed=False):
         return desktop_input.execute(command,config)
     if name == "offer":
         return _offer(config, arg)
+    if name == "minecraft_pickaxe_offer":
+        from shelter_core import implicit_intent
+        from shelter_core.minecraft_companion import MINECRAFT
+        return implicit_intent.accept_pickaxe(MINECRAFT, arg, confirmed)
     if name == "display":
         from shelter_core import display
         kind, _, rest = (p.strip() for p in arg.partition("|"))
@@ -764,6 +768,24 @@ def _answer(config, question, guest=False):
         _resume_dialogue()
         return []
 
+    from shelter_core import personal_services
+    personal = personal_services.command(question)
+    if personal:
+        if guest or delivery:
+            reply = "Личные подключения доступны владельцу в Shelter."
+        else:
+            try:
+                reply = personal_services.answer(config, personal)
+            except (ValueError, RuntimeError) as error:
+                reply = str(error)
+        tasks.check()
+        status = "Ответ из личного подключения озвучен."
+        bus.publish("reply", text=status, fast=True, session_id=token.session_id if token else None)
+        tasks.reply(status)
+        voice.speak_stream([reply])
+        _resume_dialogue()
+        return []
+
     from shelter_core import live_facts
     fact = live_facts.answer(question, config)
     if fact is not None:
@@ -895,6 +917,19 @@ def _answer(config, question, guest=False):
         else:
             voice.inject(command, question)
         return []
+    if not guest and not delivery and not desktop_request:
+        from shelter_core import implicit_intent
+        suggestion = implicit_intent.suggest(question, config, game_session=game_session)
+        if suggestion is not None:
+            if suggestion.action:
+                CONFIRMATIONS.request({"offer": True, "actions": [suggestion.action]},
+                                      float((config.get("confirm") or {}).get("timeout", 20)))
+                tasks.continue_dialogue()
+            reply = suggestion.reply
+            if suggestion.action and voice.HOTKEY_GUARD.is_set():
+                reply += " Нажмите кнопку ещё раз и скажите «да» или «нет»."
+            return finish_local(reply, game=suggestion.game)
+
     run_action({"type": "overlay", "seconds": 0, "text": "PROCESSING"})
     acted = []
     approved_desktop = set()
@@ -1183,6 +1218,8 @@ def actions_for(config, kind, payload):
         return [{"type": "overlay", "seconds": 4, "text": "CANCELLED"}]
     if kind == "listen_timeout":
         return [{"type": "close"}]
+    if kind == "personal_notice":
+        return [{"type": "say", "text": payload}]
     if kind == "timer":
         item = payload if isinstance(payload, dict) else {"label": payload or "", "kind": "timer"}
         label = (item.get("label") or "").strip()
@@ -1235,27 +1272,34 @@ def persona_runtime(config):
     voice.set_voice(clone_ref, lambda: voice.configure_cache(config))
 
 
-def switch_persona(config, persona_id):
+def switch_persona(config, persona_id, *, manual=False):
     """«Стань аниме-тянкой»: характер, голос и окно меняются сразу, без перезапуска."""
     from shelter_core import discord_voice, personas
     from shelter_core.avatar import AVATAR
     from shelter_core import actions
+    replace_overlay = AVATAR.enabled and (actions.overlay_alive() or LISTENING.is_set())
     with discord_voice.BRIDGE.persona_change():
         persona = personas.switch(config, persona_id)
-        tasks.continue_dialogue()
+        if not manual:
+            tasks.continue_dialogue()
         persona_runtime(config)
-    actions.close_hud()                       # реактор Джарвиса — не её интерфейс (и наоборот)
     AVATAR.configure(config)
     if AVATAR.builtin:
-        AVATAR.start()
-        AVATAR.trigger("listening")
+        actions.close_hud()
+        dialogue = not manual or LISTENING.is_set()
+        AVATAR.start(dialogue=dialogue, preview=manual)
+        AVATAR.trigger("listening" if dialogue else "idle")
+    elif AVATAR.enabled:
+        actions.close_hud()
+    elif replace_overlay:
+        run_action({"type": "overlay", "seconds": 0, "text": _wake_label(config)})
     bus.publish("persona", persona=personas.public(persona))
     print(f">> PERSONA  //  {persona.get('name', persona_id)}")
     # Фраза превращения звучит первой и запоминается — готовим её проверенным
     # дублем заранее (секунда-две), а не потоком на удачу.
     reply = persona.get("switch_reply") or f"Теперь я {persona.get('name', persona_id)}."
     try:
-        if voice.ENGINE != "clone" or voice.clone_ready():
+        if not manual and (voice.ENGINE != "clone" or voice.clone_ready()):
             voice.prepare([reply])
     except Exception as error:
         print(f"[tts] фраза превращения не подготовлена: {error}")
@@ -1304,7 +1348,7 @@ def start_services(config, dry_run=False):
     store.recover_runs()
     tts_cfg = config.get("tts") or {}
     voice.SPEAKER = tts_cfg.get("speaker", voice.SPEAKER)
-    voice.ENGINE = tts_cfg.get("engine", voice.ENGINE)
+    voice.ENGINE = neural.effective_engine(config, tts_cfg.get("engine", voice.ENGINE))
     voice.CLOUD_TTS = config if voice.ENGINE == "cloud" else {}
     voice.SILERO_MODEL = (tts_cfg.get("silero") or {}).get("model", "v5_6_ru")
     voice.SILERO_THREADS = int((tts_cfg.get("silero") or {}).get("threads", 2))
@@ -1475,6 +1519,7 @@ def core_status(config, cap):
         "workers": dict(WORKERS),
         # Для главной: «жду подтверждения», «выполняю …», что в очереди.
         "confirming": CONFIRMATIONS.active(),
+        "confirmation_needs_wake": voice.HOTKEY_GUARD.is_set() and not LISTENING.is_set(),
         "executing": bool(RUNNER and RUNNER._current is not None),
         "task": (RUNNER.current_label if RUNNER else "") or "",
         "queued": RUNNER._jobs.qsize() if RUNNER else 0,
@@ -1499,10 +1544,14 @@ def run(config, dry_run):
     global RUNNER
     RUNNER = runner
     companion = CompanionServer(config, events)
-    companion.start()
+    try:
+        companion.start()
+    except (OSError, ValueError):
+        # A busy port or invalid TLS config must not stop the rest of Jarvis.
+        print(">> COMPANION  //  Не удалось запустить пульт: проверьте порт и TLS.")
     from shelter_core.minecraft_companion import MINECRAFT
     control = ControlServer(config, events, cap, lambda: core_status(config, cap),
-                            minecraft=None if dry_run else MINECRAFT)
+                            minecraft=None if dry_run else MINECRAFT, companion=companion)
     control.start()
     bus.publish("state", text="online")
     threads = []
@@ -1547,6 +1596,8 @@ def run(config, dry_run):
         triggers.start(events, config)        # события и расписания сценариев
         from shelter_core import telegram_bot
         telegram_bot.start(config, events)    # свой бот: сопряжённые чаты владельца
+        from shelter_core import personal_services
+        threading.Thread(target=personal_services.watch, args=(config, events, stop), name="personal-services", daemon=True).start()
     try:
         while True:
             from shelter_core.avatar import AVATAR
@@ -1573,6 +1624,8 @@ def run(config, dry_run):
                 bus.publish("command", text=payload.get("description") or ", ".join(payload.get("keywords") or []))
             elif kind == "timer":
                 bus.publish("reminder", text=(payload or {}).get("label", "") if isinstance(payload, dict) else str(payload))
+            elif kind == "personal_notice":
+                bus.publish("reminder", text="Новое уведомление из личного подключения.")
             if kind == "wake" and payload != "voice" and not dry_run:
                 # Мгновенный отклик на «Джарвис»: сигнал и тише всё остальное.
                 wake_cfg = config.get("wake") or {}

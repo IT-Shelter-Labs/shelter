@@ -99,23 +99,46 @@ def explain(phrase, config, draft=None, semantic=False):
                                       "Уточните фразы, чтобы не было неоднозначности.")
         return result
 
-    from shelter_core import fastpath
+    from shelter_core import discord_link, fastpath, obs, policy
     calls = []
+    blocked = False
 
     def collect(name, arg):
+        nonlocal blocked
         calls.append({"tool": name, "arg": arg, "text": TOOL_TEXT.get(name, name)})
+        # Opening the last cited source is a special fast-path branch, not run_tool().
+        if name != "open_source" and not policy.allowed(config, name):
+            blocked = True
+            return "fail", ""
         return "done", ""
 
+    raw = str(phrase).strip()
+    # Preserve dictated case and punctuation in a preview, just as at runtime.
+    start = raw.lower().find(rest) if heard else -1
+    request = raw[start:start + len(rest)] if start >= 0 else text if heard else raw
+
+    # These recognizers are pure. Preview never connects to either app.
+    obs_command = obs.voice_action(request)
+    discord_command = discord_link.voice_action(request) if obs_command is None else None
+    if obs_command is not None or discord_command is not None:
+        tool = "obs" if obs_command is not None else "discord"
+        enabled = policy.allowed(config, tool)
+        result.update(route="builtin" if enabled else "blocked",
+                      title=("Распознана команда OBS" if tool == "obs" else "Распознана команда Discord") if enabled
+                            else "Команда распознана, но действие выключено в настройках")
+        if enabled:
+            result["detail"] += "Подключение и состояние приложения здесь не проверяются."
+        return result
+
     try:
-        raw = str(phrase).strip()
-        # Preserve dictated case and punctuation in a preview, just as at runtime.
-        start = raw.lower().find(rest) if heard else -1
-        request = raw[start:start + len(rest)] if start >= 0 else text if heard else raw
         handled = fastpath.handle(request, config, run_tool=collect, dry=True)
     except Exception as error:
         handled = None
         result["warnings"].append(f"Встроенные команды не проверены: {error}")
     if handled is not None:
+        if blocked:
+            result.update(route="blocked", calls=calls, title="Команда распознана, но действие выключено в настройках")
+            return result
         reply, _acted = handled
         result.update(route="builtin", calls=calls,
                       title="Выполнит встроенную команду: " + ", ".join(c["text"] for c in calls) if calls else "Ответит сразу, без нейросети",

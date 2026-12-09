@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { app, init, toast, toastError, onThemeChange } from "./lib/store.svelte";
+  import { app, init, stopPolling, toast, toastError, onThemeChange } from "./lib/store.svelte";
   import { on, type UpdateStatus } from "./lib/api";
   import { applyTheme, watchSystemTheme } from "./lib/theme";
   import Dialog from "./components/Dialog.svelte";
@@ -23,7 +23,7 @@
     void (async () => {
       try { await init(); }
       catch (e) { app.connectionError = String(e); toastError(e); }
-      if (closed) return;
+      if (closed) { stopPolling(); return; }
       const [offUpdate, offError] = await Promise.all([
         on<UpdateStatus>("updates:status", (status) => {
           if (status.automatic && status.phase === "ready" && status.version !== notifiedVersion) {
@@ -40,17 +40,17 @@
       ready = true;
       if (!app.info?.minimized || !app.user.onboarded) await getCurrentWindow().show();
     })().catch(toastError);
-    return () => { closed = true; disposeUpdate?.(); disposeUpdateError?.(); stopWatching(); onThemeChange(undefined); };
+    return () => { closed = true; stopPolling(); disposeUpdate?.(); disposeUpdateError?.(); stopWatching(); onThemeChange(undefined); };
   });
 </script>
 
 <GlassAtmosphere />
 {#if ready}
-  {#if app.user.onboarded}
+  {#if app.setupWizard || (!app.user.onboarded && !app.setupDeferred)}
+    <Onboarding />
+  {:else}
     <Shell />
     <TelegramDraft />
-  {:else}
-    <Onboarding />
   {/if}
 {/if}
 <Toasts />

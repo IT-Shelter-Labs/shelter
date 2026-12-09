@@ -10,9 +10,10 @@ audio:
   echo_cancel: false      # «пользуюсь колонками»: вычитать из микрофона звук компьютера (компонент aec)
 
 tts:
+  # auto — установленный фирменный голос, иначе Piper;
   # piper — лёгкий голос на процессоре (models/piper/<голос>);
   # clone — клонированный голос по своему образцу (нужна видеокарта NVIDIA, см. README).
-  engine: piper
+  engine: auto
   piper:
     voice: ruslan         # ruslan | dmitri | denis | irina
     speed: 1.0
@@ -52,6 +53,7 @@ wake:
   sensitivity: 0.5        # kws: выше — слышит невнятное имя, но чаще ошибается
   follow_up: 12           # секунды разговора без повторного «Джарвис»
   close_after_action: false
+  hotkey_once: true       # кнопка принимает одну реплику; обращение по имени по-прежнему открывает разговор
   earcon: true            # короткий сигнал сразу на обращение
   duck: 0.3               # громкость игр и музыки, пока Джарвис слушает (1 — не трогать)
   barge_in: true          # перебить ответ: «хватит», «стоп», «Джарвис»
@@ -159,6 +161,7 @@ companion:
   enabled: false
   host: "127.0.0.1"
   port: 8765
+  files_enabled: false
 
 control:
   port: 8770

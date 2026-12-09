@@ -8,6 +8,12 @@ import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 
 object Endpoints {
+    fun personalChannelSecure(raw: String): Boolean = runCatching {
+        val uri = URI(checked(raw, true))
+        val host = uri.host.removePrefix("[").removeSuffix("]").lowercase()
+        uri.scheme == "https" || uri.scheme == "http" && host in setOf("localhost", "127.0.0.1", "::1")
+    }.getOrDefault(false)
+
     fun sameOrigin(first: String, second: String): Boolean {
         fun origin(raw: String): Triple<String, String, Int> {
             val uri = URI(raw)
@@ -38,12 +44,20 @@ class Transport {
     fun cancel() = connections.toList().forEach { it.disconnect() }
 
     fun json(base: String, path: String, token: String = "", body: JSONObject? = null, lan: Boolean = false): JSONObject {
-        val address = Endpoints.checked(base, lan) + path
+        val endpoint = Endpoints.checked(base, lan)
+        require(path != "/api/personal" || Endpoints.personalChannelSecure(endpoint)) {
+            "Для почты и календаря нужен HTTPS-адрес компьютера."
+        }
+        val address = endpoint + path
         val connection = URI(address).toURL().openConnection() as HttpURLConnection
         connections.add(connection)
         try {
             connection.connectTimeout = 10000
-            connection.readTimeout = if (path.startsWith("/api/audio")) 12000 else 60000
+            connection.readTimeout = when {
+                path in setOf("/api/pair", "/api/desk", "/api/files", "/api/capabilities") -> 8000
+                path.startsWith("/api/audio") -> 12000
+                else -> 60000
+            }
             connection.instanceFollowRedirects = false // Bearer-ключ никогда не уходит вслед за перенаправлением.
             connection.requestMethod = if (body == null) "GET" else "POST"
             connection.setRequestProperty("Accept", "application/json")
@@ -70,7 +84,9 @@ class Transport {
             val result = runCatching { JSONObject(buffer.toString("UTF-8")) }.getOrDefault(JSONObject())
             if (code !in 200..299) {
                 val reason = when (code) {
-                    401, 403 -> "Нет доступа: проверьте сопряжение или ключ"
+                    401 -> "Нет доступа: проверьте сопряжение или ключ"
+                    403 -> if (path == "/api/personal") result.optString("error", "Доступ к подключению выключен")
+                        else "Нет доступа: проверьте сопряжение или ключ"
                     429 -> "Лимит сервиса исчерпан; повторите позднее"
                     in 300..399 -> "Сервер перенаправляет запрос. Укажите конечный адрес в настройках"
                     else -> result.optJSONObject("error")?.optString("message") ?: result.optString("error", "Сервер ответил: $code")

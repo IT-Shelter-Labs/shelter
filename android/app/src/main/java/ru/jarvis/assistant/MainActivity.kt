@@ -1,6 +1,7 @@
 package ru.jarvis.assistant
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.NotificationManager
@@ -9,10 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,12 +25,18 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -44,15 +52,27 @@ class MainActivity : Activity(), RecognitionListener {
     private val db by lazy { History(this) }
     private val localCommands by lazy { MobileCommands(db) }
     private val deviceActions by lazy { DeviceActions(this, requestBluetooth = {
-        if (Build.VERSION.SDK_INT >= 31) requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 10)
+        if (Build.VERSION.SDK_INT >= 31) requestDevicePermission(Manifest.permission.BLUETOOTH_CONNECT, 10)
     }) }
     private val chat by lazy { MobileChat(applicationContext) }
+    private val personal by lazy { MobilePersonal(applicationContext, chat) }
     private val brain get() = chat.brain
     private val models by lazy { ModelDownloads(this) }
     private val pc = Transport()
     private val sound = PcAudio()
     private var requestJob: Job? = null
+    private var pairing = false
+    private val cameraPairPermission = 18
+    private val cameraPairResult = 19
+    private val photoPairResult = 20
     private var downloadJob: Job? = null
+    private var avatarDownload: Job? = null
+    private var avatarDownloadId: String? = null
+    private var avatarStatusModel: String? = null
+    private var avatarDownloadMessage = ""
+    private var avatarDownloadStatus: TextView? = null
+    // A cancelled job still owns its files until its IO cleanup has finished.
+    private val transferInProgress get() = downloadJob != null
     private var downloadState = ""
     private var downloadLabel: TextView? = null
     private var downloadProgress: ProgressBar? = null
@@ -64,9 +84,30 @@ class MainActivity : Activity(), RecognitionListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var screen = "home"
-    private var settingsSection = "connection"
+    private val phoneFiles by lazy { PhoneFiles(cacheDir, contentResolver) }
+    private var deskPoll: Job? = null
+    private var deskBusy = false
+    private var deskRefresh: ((JSONObject?, String?) -> Unit)? = null
+    private var fileTransfer: Job? = null
+    private var fileListJob: Job? = null
+    private var selectedDownload = ""
+    private var fileState = ""
+    private var fileResult = false
+    private var fileRows: LinearLayout? = null
+    private var fileStatus: TextView? = null
+    private var fileSend: Button? = null
+    private var fileReady = false
+    private var settingsSection = "overview"
+    private var pairReturn = "pc"
+    private var manualPair = false
+    private var scenarioRows: LinearLayout? = null
+    private var stopButton: ImageButton? = null
     private var draft = ""
+    private var pcTask = false
     private var voicePermissionAction = ""
+    private var resumeVoiceAfterPermission = false
+    private var refreshPermissionsOnResume = false
+    private var resumeScreenAfterOverlay = false
     private var statusText = ""
     private var stage: CompanionStage? = null
     private var speechId: String? = null
@@ -80,13 +121,14 @@ class MainActivity : Activity(), RecognitionListener {
     private lateinit var messages: LinearLayout
     private var scenarios = JSONArray()
     private var remoteMessages = JSONArray()
+    private lateinit var palette: MobileAppearance
     private var background = Color.rgb(12, 21, 36)
     private var panel = Color.rgb(25, 38, 57)
     private var ink = Color.rgb(237, 245, 255)
     private var secondary = Color.rgb(166, 188, 211)
     private var accent = Color.rgb(122, 200, 187)
     private val mode get() = prefs.getString("mode", if (base.isBlank()) "cloud" else "pc")!!
-    private val lan get() = prefs.getBoolean("lan", false)
+    private val lan get() = chat.lan
     private val base get() = prefs.getString("pc", "")!!
     private val historyScope get() = mode + ":" + if (mode == "cloud") prefs.getString("cloud", "") + ":" + prefs.getString("model", "") else "device"
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -102,6 +144,7 @@ class MainActivity : Activity(), RecognitionListener {
         panelPhase = phase
         panelActive = active
         stage?.render(labels.text(phase), active)
+        updateStopAction()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,9 +153,18 @@ class MainActivity : Activity(), RecognitionListener {
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         screen = savedInstanceState?.getString("screen")
             ?: if (!prefs.getBoolean("onboarded", false) && !prefs.contains("mode") && !prefs.contains("cloud") && base.isBlank()) "welcome" else "home"
-        settingsSection = savedInstanceState?.getString("settingsSection") ?: "connection"
+        settingsSection = savedInstanceState?.getString("settingsSection") ?: "overview"
+        pairReturn = savedInstanceState?.getString("pairReturn") ?: "pc"
+        manualPair = savedInstanceState?.getBoolean("manualPair") == true
         if (intent.action == WakeService.SHOW_COMPANION) screen = "home"
+        if (intent.action == MobilePersonal.OPEN) screen = "personal"
         draft = savedInstanceState?.getString("draft").orEmpty()
+        pcTask = savedInstanceState?.getBoolean("pcTask") == true
+        selectedDownload = savedInstanceState?.getString("selectedDownload").orEmpty()
+        voicePermissionAction = savedInstanceState?.getString("voicePermissionAction").orEmpty()
+        resumeVoiceAfterPermission = savedInstanceState?.getBoolean("resumeVoiceAfterPermission") == true
+        refreshPermissionsOnResume = savedInstanceState?.getBoolean("refreshPermissionsOnResume") == true
+        resumeScreenAfterOverlay = savedInstanceState?.getBoolean("resumeScreenAfterOverlay") == true
         tts = TextToSpeech(this) { result ->
             if (result == TextToSpeech.SUCCESS) applyTts()
         }
@@ -135,7 +187,7 @@ class MainActivity : Activity(), RecognitionListener {
                     WakeService.HANDS_FREE -> companion("Управляю приложениями")
                     "" -> if (panelPhase in setOf("Жду голосового вызова", "Слушаю", "Управляю приложениями")) companion("Готова помочь", false)
                 }
-                if (screen == "home" && mode != "pc" && requestJob?.isActive != true &&
+                if (chatScreen() && mode != "pc" && requestJob?.isActive != true &&
                     (it == WakeService.WAITING || it == WakeService.WAITING_EN)) renderHistory()
             }
         }
@@ -143,18 +195,60 @@ class MainActivity : Activity(), RecognitionListener {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("screen", screen)
         outState.putString("settingsSection", settingsSection)
-        outState.putString("draft", if (screen == "home" && ::input.isInitialized) input.text.toString() else draft)
+        outState.putString("pairReturn", pairReturn)
+        outState.putBoolean("manualPair", manualPair)
+        outState.putString("selectedDownload", selectedDownload)
+        outState.putBoolean("pcTask", pcTask)
+        outState.putString("voicePermissionAction", voicePermissionAction)
+        outState.putBoolean("resumeVoiceAfterPermission", resumeVoiceAfterPermission)
+        outState.putBoolean("refreshPermissionsOnResume", refreshPermissionsOnResume)
+        outState.putBoolean("resumeScreenAfterOverlay", resumeScreenAfterOverlay)
+        outState.putString("draft", if (chatScreen() && ::input.isInitialized) input.text.toString() else draft)
         super.onSaveInstanceState(outState)
     }
-    override fun onStart() { super.onStart(); CompanionOverlay.activityVisible.value = true; startPolling() }
+    override fun onStart() {
+        super.onStart()
+        CompanionOverlay.activityVisible.value = true
+        personal.schedule()
+        scope.launch { personal.pollNotices() }
+        startPolling()
+        startDeskPolling()
+    }
     override fun onResume() {
         super.onResume()
+        if (refreshPermissionsOnResume) {
+            refreshPermissionsOnResume = false
+            if (resumeScreenAfterOverlay) {
+                resumeScreenAfterOverlay = false
+                resumeVoiceAfterPermission = Settings.canDrawOverlays(this)
+                if (!resumeVoiceAfterPermission) voicePermissionAction = ""
+                window.decorView.post { resumeAfterPermission() }
+            }
+            if (screen in setOf("settings", "commands", "character")) { build(); return }
+        }
         if (screen == "settings") updateWakeUi()
         if (screen == "commands") build()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) resumeAfterPermission()
+    }
+
+    private fun resumeAfterPermission() {
+        if (!resumeVoiceAfterPermission || !hasWindowFocus() || isFinishing) return
+        resumeVoiceAfterPermission = false
+        val action = voicePermissionAction
+        voicePermissionAction = ""
+        if (action == "permission") {
+            state("Микрофон разрешён.")
+            if (screen == "settings") build()
+        } else if (action.isNotEmpty()) allowMicrophone(action)
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == WakeService.SHOW_COMPANION) navigate("home")
+        if (intent.action == MobilePersonal.OPEN) navigate("personal")
     }
     private fun finishSpeech(id: String?) {
         runOnUiThread {
@@ -166,12 +260,32 @@ class MainActivity : Activity(), RecognitionListener {
     }
     @Deprecated("Compatibility callback for Android back navigation")
     override fun onBackPressed() {
-        if (screen == "settings" || screen == "commands" || screen == "character") navigate("home")
+        if (parentScreen() != null || screen != "home" && screen != "welcome") goBack()
         else super.onBackPressed()
     }
+
+    private fun parentScreen(): String? = when (screen) {
+        "conversation" -> "home"
+        "character" -> "settings"
+        "pair" -> pairReturn
+        "files", "personal" -> "pc"
+        "settings" -> if (settingsSection != "overview") "settings" else null
+        else -> null
+    }
+
+    private fun goBack() {
+        when (screen) {
+            "pair" -> if (!pairing) navigate(pairReturn)
+            "character" -> showSettings("overview")
+            "settings" -> if (settingsSection != "overview") showSettings("overview") else navigate("home")
+            else -> navigate(parentScreen() ?: "home")
+        }
+    }
+
     override fun onStop() {
         CompanionOverlay.activityVisible.value = false
         companion("Готова помочь", false)
+        deskPoll?.cancel()
         polling?.cancel(); recognizer?.cancel(); sound.stop(); tts?.stop()
         requestJob?.cancel(); chat.cancel()
         super.onStop()
@@ -187,20 +301,48 @@ class MainActivity : Activity(), RecognitionListener {
         text = if (translate) labels.text(value) else value
         textSize = size
         setTextColor(ink)
-        setPadding(0, dp(5), 0, dp(5))
+        setPadding(0, dp(4), 0, dp(4))
+        setLineSpacing(dp(2).toFloat(), 1f)
     }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    private fun rounded(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(16).toFloat(); setStroke(dp(1), Color.argb(34, 116, 161, 188)) }
+    private fun rounded(color: Int): GradientDrawable = if (color == panel) {
+        palette.surface(dp(18).toFloat(), dp(1))
+    } else GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(18).toFloat()
+        setStroke(dp(1), withAlpha(secondary, 42))
+    }
+    private fun ripple(surface: Drawable, color: Int = accent) = RippleDrawable(
+        ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+            intArrayOf(withAlpha(color, 66), withAlpha(color, 44)),
+        ), surface, null,
+    )
+    private fun Button.leadingIcon(resource: Int, color: Int = secondary, size: Int = 17) {
+        val icon = getDrawable(resource)?.mutate()?.apply {
+            setTint(color)
+            setBounds(0, 0, dp(size), dp(size))
+        }
+        setCompoundDrawablesRelative(icon, null, null, null)
+        compoundDrawablePadding = dp(7)
+    }
+
     private fun button(label: String, translate: Boolean = true, action: () -> Unit) = Button(this).apply {
         text = if (translate) labels.text(label) else label
-        isAllCaps = false; setTextColor(ink); textSize = 14f
+        isAllCaps = false
+        setTextColor(actionText(ink))
+        textSize = 14f
         minHeight = dp(48); minimumHeight = dp(48)
         minWidth = 0; minimumWidth = 0
-        background = android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(Color.argb(48, 106, 192, 220)), rounded(panel), null,
-        )
+        background = ripple(rounded(panel))
+        setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); elevation = 0f; stateListAnimator = null
         setPadding(dp(10), dp(5), dp(10), dp(5)); setOnClickListener { action() }
     }
+    private fun actionText(on: Int) = ColorStateList(
+        arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+        intArrayOf(composite(withAlpha(secondary, 116), panel), on),
+    )
+
     private fun checkbox() = CheckBox(this).apply {
         setTextColor(ink)
         minHeight = dp(48)
@@ -228,21 +370,21 @@ class MainActivity : Activity(), RecognitionListener {
 
     private fun Button.selectedStyle(selected: Boolean) {
         isSelected = selected
-        if (selected) {
-            background = rounded(Color.argb(28, Color.red(accent), Color.green(accent), Color.blue(accent)))
-            setTextColor(accent)
-            setTypeface(null, Typeface.BOLD)
-        }
+        background = ripple(rounded(if (selected) palette.tintedPanel(32) else panel))
+        setTextColor(if (selected) accent else ink)
+        setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
     }
-    private fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
+    private fun row(vararg views: View, reflow: Boolean = true): LinearLayout = AdaptiveRow(this, reflow).apply {
         orientation = LinearLayout.HORIZONTAL
         views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) }) }
     }
     private fun field(parent: LinearLayout, label: String, value: String = "", secret: Boolean = false): EditText {
-        parent.addView(text(label, 12f).apply { setTextColor(secondary) })
+        val fieldId = View.generateViewId()
+        parent.addView(text(label, 13f).apply { setTextColor(secondary); labelFor = fieldId })
         return EditText(this).apply {
             setText(value); setTextColor(ink); setHintTextColor(secondary); textSize = 14f
-            isSingleLine = true; contentDescription = labels.text(label)
+            id = fieldId
+            isSingleLine = true
             inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
             background = rounded(panel); setPadding(dp(12), dp(7), dp(12), dp(7))
             minimumHeight = dp(48)
@@ -250,7 +392,7 @@ class MainActivity : Activity(), RecognitionListener {
         }
     }
     private fun card(parent: LinearLayout, title: String): LinearLayout = column().apply {
-        background = rounded(panel); setPadding(dp(14), dp(10), dp(14), dp(14))
+        background = palette.surface(dp(20).toFloat(), dp(1)); setPadding(dp(16), dp(12), dp(16), dp(16))
         parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         addView(text(title, 17f).apply {
             setTypeface(null, Typeface.BOLD)
@@ -258,38 +400,92 @@ class MainActivity : Activity(), RecognitionListener {
         })
     }
     private fun build() {
-        val theme = prefs.getString("theme", "system")
-        val light = theme == "light" || theme == "system" && resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
-        background = if (light) Color.rgb(239, 246, 251) else Color.rgb(8, 15, 23)
-        panel = if (light) Color.WHITE else Color.rgb(17, 29, 41)
-        ink = if (light) Color.rgb(18, 39, 53) else Color.rgb(234, 245, 251)
-        secondary = if (light) Color.rgb(67, 94, 110) else Color.rgb(158, 187, 204)
-        accent = if (light) Color.rgb(18, 105, 129) else Color.rgb(119, 222, 243)
+        deskPoll?.cancel()
+        deskRefresh = null
+        fileListJob?.cancel()
+        fileRows = null
+        fileStatus = null
+        fileSend = null
+        palette = MobileAppearance.read(this)
+        background = palette.background
+        panel = palette.panel
+        ink = palette.ink
+        secondary = palette.secondary
+        accent = palette.accent
         downloadLabel = null
         downloadProgress = null
         wakeLabel = null
         wakeButton = null
         stage = null
-        val gutter = dp(maxOf(16, (resources.configuration.screenWidthDp - 680) / 2))
-        root = column().apply { setPadding(gutter, dp(12), gutter, dp(8)); setBackgroundColor(this@MainActivity.background) }
-        if (theme == "glass") root.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.rgb(24, 62, 81), background, Color.rgb(54, 37, 76)))
-        if (Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener { v, insets ->
+        scenarioRows = null
+        stopButton = null
+        val configuration = resources.configuration
+        val showNavigation = parentScreen() == null && screen != "welcome"
+        val rail = showNavigation && configuration.screenWidthDp >= 520 &&
+            (configuration.screenWidthDp > configuration.screenHeightDp || configuration.screenWidthDp >= 720)
+        val railWidth = if (rail) 96 else 0
+        val gutter = dp(maxOf(16, (configuration.screenWidthDp - railWidth - 680) / 2))
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = palette.backdrop()
+        }
+        root = column().apply {
+            setPadding(gutter, dp(12), gutter, dp(8))
+        }
+        shell.addView(root, LinearLayout.LayoutParams(0, -1, 1f))
+        var navigation: View? = null
+        if (Build.VERSION.SDK_INT >= 30) shell.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val ime = insets.getInsets(WindowInsets.Type.ime())
-            v.setPadding(gutter + bars.left, dp(12) + bars.top, gutter + bars.right, dp(8) + maxOf(bars.bottom, ime.bottom))
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            navigation?.visibility = if (insets.isVisible(WindowInsets.Type.ime())) View.GONE else View.VISIBLE
             insets
         }
-        setContentView(root)
+        setContentView(shell)
         if (Build.VERSION.SDK_INT >= 30) {
             val flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (light) flags else 0, flags)
+            window.insetsController?.setSystemBarsAppearance(0, flags)
             window.isNavigationBarContrastEnforced = false
+        } else {
+            window.statusBarColor = background
+            window.navigationBarColor = background
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = 0
         }
-        root.addView(text(when (screen) { "settings" -> "Настройки"; "commands" -> "Команды"; "character" -> "Персонаж"; else -> getString(R.string.app_name) }, 28f).apply {
+        val header = LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+        }
+        val screenTitle = when (screen) {
+            "settings" -> settingsTitle()
+            "commands" -> "Команды"
+            "character" -> "Персонаж"
+            "pc" -> "Мой компьютер"
+            "pair" -> "Подключить компьютер"
+            "files" -> "Файлы"
+            "conversation" -> "Разговор"
+            "personal" -> "Почта и календарь"
+            else -> getString(R.string.app_name)
+        }
+        if (parentScreen() != null) header.addView(iconAction("Назад", R.drawable.ic_arrow_left) { goBack() },
+            LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
+        if (screen in setOf("home", "welcome")) header.addView(brandIcon(),
+            LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(10) })
+        header.addView(text(screenTitle, 25f).apply {
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (screen == "home") header.addView(button("3D", translate = false) { navigate("conversation") }.apply {
+            leadingIcon(R.drawable.ic_user_round, accent)
+            contentDescription = labels.text("Разговор с 3D-персонажем")
         })
-        status = text(statusText.ifBlank { when (mode) { "pc" -> "Подключение к компьютеру"; "cloud" -> "Облачный режим"; else -> "На устройстве" } }, 13f).apply {
+        root.addView(header)
+        val defaultStatus = when (mode) {
+            "pc" -> if (pcLinked()) "Подключение к компьютеру" else "Компьютер не подключён"
+            "cloud" -> "Облачный режим"
+            else -> "На устройстве"
+        }
+        status = text(statusText.ifBlank { defaultStatus }, 13f).apply {
             setTextColor(secondary); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = if (screen == "welcome" || (screen != "home" && statusText.isBlank())) View.GONE else View.VISIBLE
         }
@@ -304,64 +500,177 @@ class MainActivity : Activity(), RecognitionListener {
             "settings" -> settings()
             "commands" -> commands()
             "character" -> character()
+            "pc" -> computerScreen()
+            "pair" -> pairScreen()
+            "personal" -> personalScreen()
+            "files" -> filesScreen()
+            "conversation" -> home(immersive = true)
             else -> home()
         }
-        if (screen != "welcome") root.addView(
-            row(tab("Чат", "home"), tab("Команды", "commands"), tab("Персонаж", "character"), tab("Настройки", "settings")).apply {
-                background = rounded(panel)
-                setPadding(dp(3), dp(2), dp(3), dp(2))
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) },
-        )
+        if (showNavigation) {
+            val tabs = arrayOf(
+                tab("Чат", "home"), tab("Команды", "commands"), tab("ПК", "pc"), tab("Настройки", "settings"),
+            )
+            val nav = if (rail) {
+                val scrollNavigation = ScrollView(this).apply {
+                    isFillViewport = true
+                    isVerticalScrollBarEnabled = false
+                    addView(column().apply {
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        for (tab in tabs) addView(tab, LinearLayout.LayoutParams(-1, -2))
+                    })
+                }
+                shell.addView(scrollNavigation, 0, LinearLayout.LayoutParams(dp(railWidth), -1).apply {
+                    marginStart = dp(8)
+                    topMargin = dp(12)
+                    bottomMargin = dp(8)
+                })
+                scrollNavigation
+            } else {
+                row(*tabs, reflow = false).apply {
+                    setPadding(dp(2), 0, dp(2), 0)
+                    root.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+                }
+            }
+            nav.background = palette.surface(dp(22).toFloat(), dp(1))
+            navigation = nav
+        }
         window.decorView.requestApplyInsets()
+        startDeskPolling()
     }
 
-    private fun tab(label: String, target: String) = button(label) { navigate(target) }.apply {
-        textSize = 12f
-        setPadding(dp(2), dp(6), dp(2), dp(6))
-        selectedStyle(screen == target)
+    private fun tab(label: String, target: String) = column().apply {
+        val active = screen == target
+        val color = if (active) accent else secondary
+        val tint = withAlpha(accent, if (active) 34 else 0)
+        background = ripple(GradientDrawable().apply { setColor(tint); cornerRadius = dp(17).toFloat() })
+        isSelected = active
+        isFocusable = true
+        gravity = android.view.Gravity.CENTER
+        minimumHeight = dp(54)
+        setPadding(dp(1), dp(6), dp(1), dp(5))
+        addView(MobileNavIcon(context, target, color), LinearLayout.LayoutParams(dp(23), dp(23)))
+        val shown = if (target == "settings" && (resources.configuration.screenWidthDp < 380 ||
+            resources.configuration.fontScale >= 1.25f)) "Меню" else label
+        addView(text(shown, 11f).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = android.view.Gravity.CENTER
+            setTextColor(color)
+            if (active) setTypeface(null, Typeface.BOLD)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(-1, -2))
+        contentDescription = labels.text(label)
+        setOnClickListener { navigate(target) }
     }
+
+    private fun chatScreen() = screen == "home" || screen == "conversation"
 
     private fun navigate(target: String) {
         if (screen == target) return
-        if (screen == "home" && ::input.isInitialized) draft = input.text.toString()
+        if (target == "settings" && screen != "pair") settingsSection = "overview"
+        openScreen(target)
+    }
+
+    private fun openScreen(target: String) {
+        if (chatScreen() && ::input.isInitialized) draft = input.text.toString()
         recognizer?.cancel()
         // A live request holds its answer view. Stop it before changing screens.
-        if (requestJob?.isActive == true && screen == "home") stop(false)
+        if (requestJob?.isActive == true && chatScreen()) stop(false)
         screen = target
+        statusText = ""
         build()
+        startPolling()
+    }
+
+    private fun brandIcon() = ImageView(this).apply {
+        setImageResource(R.drawable.jarvis_icon)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    private fun iconAction(label: String, icon: Int, primary: Boolean = false, action: () -> Unit) =
+        ImageButton(this).apply {
+            contentDescription = labels.text(label)
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(if (primary) palette.accentInk else accent)
+            background = ripple(rounded(if (primary) accent else panel), if (primary) palette.accentInk else accent)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val space = dp(13)
+            setPadding(space, space, space, space)
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            setOnClickListener { action() }
+        }
+
+    private fun primary(label: String, action: () -> Unit) = button(label, action = action).apply {
+        background = ripple(rounded(accent), palette.accentInk)
+        setTextColor(actionText(palette.accentInk))
+    }
+
+    private fun routeRow(parent: LinearLayout, title: String, detail: String, icon: Int, action: () -> Unit) {
+        val label = listOf(title, detail).filter(String::isNotBlank).joinToString("\n", transform = labels::text)
+        parent.addView(button(label, translate = false, action = action).apply {
+            val heading = labels.text(title)
+            text = SpannableString(label).apply {
+                setSpan(StyleSpan(Typeface.BOLD), 0, heading.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (detail.isNotBlank()) {
+                    setSpan(ForegroundColorSpan(secondary), heading.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(RelativeSizeSpan(0.9f), heading.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+            textSize = 16f
+            gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(16), dp(12), dp(16), dp(12))
+            leadingIcon(icon, accent, 20)
+            compoundDrawablePadding = dp(14)
+            val arrow = getDrawable(R.drawable.ic_chevron_right)?.mutate()?.apply {
+                setTint(secondary)
+                setBounds(0, 0, dp(16), dp(16))
+            }
+            setCompoundDrawablesRelative(compoundDrawablesRelative[0], null, arrow, null)
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
     }
 
     private fun welcome() {
-        body.addView(CompanionStage(this, panel, ink, accent).apply {
-            render(labels.text("Готова помочь"), false)
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
         body.addView(text("Где будет работать помощник?", 24f).apply { setTypeface(null, Typeface.BOLD) })
-        body.addView(text("Выберите режим. Его можно сменить в настройках.", 15f).apply { setTextColor(secondary) })
-        body.addView(languageChoice())
-        fun option(title: String, detail: String, value: String, available: Boolean = true) {
-            val box = card(body, title)
-            box.addView(text(detail, 14f).apply { setTextColor(secondary) })
-            box.addView(button("Настроить") {
-                prefs.edit().putString("mode", value).putBoolean("onboarded", true).apply()
-                screen = "settings"
-                build()
-            }.apply { isEnabled = available })
+        body.addView(text("Выберите режим. Его можно сменить в настройках.", 15f).apply { setTextColor(secondary) },
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+        routeRow(body, "Мой компьютер", "Подключите телефон по QR-коду", R.drawable.ic_monitor) { openPcSetup() }
+        routeRow(body, "Облако", "Модель с ключом вашего провайдера", R.drawable.ic_message_square_text) {
+            finishOnboarding("cloud")
+            showSettings("connection")
         }
-        option("Мой компьютер", "Подключитесь по коду, чтобы пользоваться моделями, голосом и командами своего ПК.", "pc")
-        option("Облако", "Выберите провайдера и модель. Нужен ключ вашего сервиса.", "cloud")
         val localIssue = models.localIssue()
-        option("На устройстве", localIssue ?: "Для беседы скачайте компактную модель. После загрузки она работает без сети.",
-            "local", available = localIssue == null)
+        if (localIssue == null) routeRow(body, "На устройстве", "Работает без сети после загрузки модели", R.drawable.ic_terminal) {
+            finishOnboarding("local")
+            showSettings("connection")
+        } else body.addView(text(localIssue, 14f).apply { setTextColor(secondary) })
+        body.addView(languageChoice(), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
     }
-    private fun home() {
-        stage = CompanionStage(this, panel, ink, accent).also {
-            body.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-            it.render(labels.text(panelPhase), panelActive)
+
+    private fun finishOnboarding(value: String) {
+        prefs.edit().putString("mode", value).putBoolean("onboarded", true).apply()
+    }
+
+    private fun home(immersive: Boolean = false) {
+        if (immersive) {
+            stage = CompanionStage(this, palette, immersive = true).also { characterStage ->
+                body.addView(characterStage, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+                characterStage.render(labels.text(panelPhase), panelActive)
+                timeline.addOnLayoutChangeListener { scroll, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                    if (bottom - top != oldBottom - oldTop) {
+                        characterStage.fitViewport(bottom - top - scroll.paddingTop - scroll.paddingBottom - dp(12))
+                    }
+                }
+            }
+            body.addView(text("Перетащите персонажа по сцене. Нажмите, чтобы он помахал.", 13f).apply { setTextColor(secondary) })
         }
         messages = column()
         body.addView(messages)
         if (mode == "pc") renderRemote() else renderHistory()
-        val composer = column().apply { background = rounded(panel); setPadding(dp(8), dp(8), dp(8), dp(4)) }
+        val composer = column().apply { background = palette.surface(dp(22).toFloat(), dp(1)); setPadding(dp(8), dp(8), dp(8), dp(4)) }
         wakeLabel = text("", 12f).apply { setTextColor(accent); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         composer.addView(wakeLabel)
         input = EditText(this).apply {
@@ -372,12 +681,31 @@ class MainActivity : Activity(), RecognitionListener {
             contentDescription = labels.text("Сообщение помощнику")
             setText(draft)
         }
-        composer.addView(input)
-        composer.addView(row(button("Говорить") { microphone() }, button("Стоп") { stop() }, button("Отправить") { send(input.text.toString()) }.apply {
-            background = rounded(accent)
-            setTextColor(if (Color.luminance(accent) > 0.45f) Color.rgb(8, 30, 43) else Color.WHITE)
-            setTypeface(null, Typeface.BOLD)
-        }))
+        if (mode == "pc" && pcLinked()) {
+            val chatTab = button("Чат") {}.apply { selectedStyle(!pcTask) }
+            val taskTab = button("Задача ПК") {}.apply { selectedStyle(pcTask) }
+            fun route(task: Boolean) {
+                pcTask = task
+                chatTab.selectedStyle(!task); taskTab.selectedStyle(task)
+                input.hint = labels.text(if (task) "Что сделать на ПК?" else "Напишите сообщение")
+            }
+            chatTab.setOnClickListener { route(false) }
+            taskTab.setOnClickListener { route(true) }
+            route(pcTask)
+            composer.addView(row(chatTab, taskTab))
+        }
+        val controls = LinearLayout(this).apply {
+            gravity = android.view.Gravity.BOTTOM
+            addView(iconAction("Говорить", R.drawable.ic_mic) { microphone() },
+                LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(6) })
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+            stopButton = iconAction("Стоп", R.drawable.ic_square) { stop() }
+            addView(stopButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(6) })
+            addView(iconAction("Отправить", R.drawable.ic_send, primary = true) { send(input.text.toString()) },
+                LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(6) })
+        }
+        composer.addView(controls)
+        composer.setPadding(dp(8), dp(4), dp(8), dp(8))
         root.addView(composer)
         updateWakeUi()
     }
@@ -386,7 +714,7 @@ class MainActivity : Activity(), RecognitionListener {
         val box = card(messages, "Чем помочь?")
         val localIssue = if (mode == "local") models.localIssue() else null
         val setup = when (mode) {
-            "pc" -> if (chat.token.isBlank()) "Подключить компьютер" else null
+            "pc" -> if (!pcLinked()) "Подключить компьютер" else null
             "cloud" -> if (prefs.getString("cloud", "").isNullOrBlank()) "Настроить облачную модель" else null
             else -> when {
                 localIssue != null -> "Сменить режим"
@@ -394,35 +722,386 @@ class MainActivity : Activity(), RecognitionListener {
                 else -> null
             }
         }
-        val hint = localIssue ?: if (setup == null) "Напишите сообщение или нажмите «Говорить»."
-            else "Команды телефона доступны сразу. Настройте модель для беседы."
-        box.addView(text(hint, 14f).apply { setTextColor(secondary) })
-        if (setup != null) box.addView(button(setup) { navigate("settings") })
+        val hint = when {
+            setup == null -> "Напишите сообщение или нажмите «Говорить»."
+            mode == "pc" -> "Подключите компьютер, чтобы использовать его модели и голос."
+            else -> "Команды телефона доступны сразу. Настройте модель для беседы."
+        }
+        box.addView(text(localIssue ?: hint, 15f).apply { setTextColor(secondary) })
+        if (setup != null) box.addView(primary(setup) {
+            if (mode == "pc") openPcSetup() else showSettings("connection")
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         box.addView(row(
             button("Который час") { send(labels.text("Который час")) },
             button("Открой TikTok") { send(labels.text("Открой TikTok")) },
-        ))
+        ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     }
-    private fun line(role: String, value: String): TextView = text(labels.text(if (role == "user") "Вы" else if (mode == "pc") "Помощник" else avatar.name) + "\n" + value, translate = false).apply {
-        setPadding(dp(14), dp(10), dp(14), dp(12)); background = rounded(if (role == "user") Color.argb(24, 90, 211, 230) else panel)
-        setTextIsSelectable(true); messages.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+
+    private fun line(role: String, value: String): TextView {
+        val own = role == "user"
+        val name = labels.text(if (own) "Вы" else if (mode == "pc") "Помощник" else avatar.name)
+        return text("", translate = false).apply {
+            text = SpannableString("$name\n$value").apply {
+                setSpan(ForegroundColorSpan(secondary), 0, name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(.86f), 0, name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(StyleSpan(Typeface.BOLD), 0, name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+            background = rounded(if (own) palette.tintedPanel(34) else panel)
+            setTextIsSelectable(true)
+            messages.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(10)
+                if (own) marginStart = dp(22) else marginEnd = dp(22)
+            })
+        }
     }
     private fun renderHistory() {
-        if (screen != "home") return
+        if (!chatScreen()) return
         messages.removeAllViews()
         val history = db.recent(historyScope)
         if (history.isEmpty()) emptyChat() else history.forEach { line(it.role, it.text) }
-        timeline.post { timeline.fullScroll(View.FOCUS_DOWN) }
+        scrollChat()
+    }
+    private fun scrollChat() {
+        if (screen != "home" || messages.childCount == 0) return
+        val current = timeline
+        current.post { if (timeline === current && screen == "home") current.fullScroll(View.FOCUS_DOWN) }
     }
     private fun renderRemote() {
-        if (screen != "home" || mode != "pc") return
+        if (!chatScreen() || mode != "pc") return
         messages.removeAllViews()
         for (i in maxOf(0, remoteMessages.length() - 20) until remoteMessages.length()) {
             val message = remoteMessages.getJSONObject(i); line(message.optString("role"), message.optString("content"))
         }
         if (remoteMessages.length() == 0) emptyChat()
-        timeline.post { timeline.fullScroll(View.FOCUS_DOWN) }
+        else scrollChat()
     }
+    private fun pcLinked() = base.isNotBlank() && chat.token.isNotBlank()
+
+    private fun openPcSetup() {
+        pairReturn = screen
+        manualPair = false
+        openScreen("pair")
+    }
+
+    private fun selectMode(value: String) {
+        if (mode == value) return
+        stop(false)
+        stopService(Intent(this, WakeService::class.java))
+        prefs.edit().putString("mode", value).apply()
+        applyTts()
+        scope.launch { chat.closeLocal() }
+    }
+
+    private fun computerScreen() {
+        val link = card(body, "Подключение")
+        val connection = text(if (pcLinked()) "Проверяю связь с ПК…" else "Компьютер не подключён", 15f)
+        link.addView(connection.apply { setTextColor(secondary); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE })
+        link.addView(if (pcLinked()) button("Настройки подключения") { openPcSetup() }
+            else primary("Подключить по QR") { openPcSetup() })
+        if (!pcLinked()) {
+            link.addView(text("Откройте QR-код в разделе «Подключения → Телефон» на компьютере.", 14f).apply {
+                setTextColor(secondary)
+            })
+            return
+        }
+        if (mode != "pc") link.addView(button("Использовать модели этого ПК") {
+            selectMode("pc")
+            navigate("home")
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        routeRow(body, "Файлы", "Передача между телефоном и компьютером", R.drawable.ic_folder_open) { navigate("files") }
+        routeRow(body, "Почта и календарь", "Подключённые аккаунты и события", R.drawable.ic_message_square_text) { navigate("personal") }
+
+
+        val player = card(body, "Сейчас на ПК")
+        val track = text("Проверяю связь с ПК…", 16f).apply { setTextColor(secondary) }
+        player.addView(track)
+        var source = ""
+        var playing = false
+        var live = false
+        val prev = button("Назад") { deskAction("previous", source) }
+        val play = button("Пуск") { deskAction(if (playing) "pause" else "play", source) }
+        val next = button("Далее") { deskAction("next", source) }
+        player.addView(row(prev, play, next))
+        listOf(prev, play, next).forEach { it.isEnabled = false }
+
+        val box = card(body, "Громкость ПК")
+        val volume = text("Нет данных", 17f)
+        box.addView(volume)
+        var changed = false
+        val slider = SeekBar(this).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
+            progressBackgroundTintList = ColorStateList.valueOf(withAlpha(secondary, 95))
+            isEnabled = false
+            contentDescription = labels.text("Громкость ПК")
+        }
+        box.addView(slider)
+        val apply = button("Применить") { if (live) { changed = false; deskAction("volume", level = slider.progress) } }.apply { isEnabled = false }
+        box.addView(apply)
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) {}
+            override fun onStopTrackingTouch(bar: SeekBar) {}
+            override fun onProgressChanged(bar: SeekBar, level: Int, fromUser: Boolean) {
+                if (fromUser) { changed = true; volume.text = "$level%"; apply.isEnabled = live && !deskBusy }
+            }
+        })
+        val stats = card(body, "Нагрузка")
+        val usage = text("Нет данных", 16f).apply { setTextColor(secondary) }
+        stats.addView(usage)
+        deskRefresh = { data, error ->
+            live = data != null
+            connection.text = if (data != null) data.optString("name", "Jarvis") + " • " + labels.text("На связи")
+                else labels.text(error ?: "Компьютер недоступен")
+            connection.setTextColor(if (live) accent else secondary)
+            val media = data?.optJSONObject("playing")
+            source = media?.optString("source").orEmpty()
+            playing = media?.optBoolean("playing") == true
+            val title = listOf(media?.optString("title").orEmpty(), media?.optString("artist").orEmpty()).filter(String::isNotBlank).joinToString(" · ")
+            track.text = if (media == null) labels.text(if (live) "Нет активного плеера" else "Нет данных")
+                else title.ifBlank { media.optString("app").ifBlank { labels.text("Медиаплеер") } }
+            play.text = labels.text(if (playing) "Пауза" else "Пуск")
+            play.isEnabled = source.isNotBlank() && !deskBusy
+            prev.isEnabled = play.isEnabled && media?.optBoolean("previous_enabled", true) == true
+            next.isEnabled = play.isEnabled && media?.optBoolean("next_enabled", true) == true
+            val level = data?.optInt("volume", -1) ?: -1
+            slider.isEnabled = level in 0..100 && !deskBusy
+            if (!changed && level in 0..100) slider.progress = level
+            volume.text = if (level in 0..100) slider.progress.toString() + "%" else labels.text("Нет данных")
+            apply.isEnabled = changed && slider.isEnabled
+            val cpu = data?.optInt("cpu", -1) ?: -1
+            val ram = data?.optInt("ram", -1) ?: -1
+            usage.text = if (cpu in 0..100 && ram in 0..100)
+                labels.text("Процессор") + " $cpu%   ·   " + labels.text("Память") + " $ram%" else labels.text("Нет данных")
+        }
+    }
+
+    private fun personalScreen() {
+        val connection = card(body, "Подключения с компьютера")
+        connection.addView(text("Настройте Gmail, Почту Mail или Google Calendar в разделе «Подключения» на ПК и разрешите доступ с телефона.", 14f)
+            .apply { setTextColor(secondary) })
+        if (!pcLinked()) {
+            connection.addView(button("Подключить компьютер") { openPcSetup() })
+            return
+        }
+        if (!personal.secureLink()) {
+            connection.addView(text("Почта и календарь доступны только через защищённое соединение с ПК (HTTPS).", 14f)
+                .apply { setTextColor(secondary) })
+            connection.addView(button("Настроить подключение к ПК") { openPcSetup() })
+            return
+        }
+        connection.addView(checkbox().apply {
+            text = labels.text("Уведомления о почте и событиях")
+            isChecked = prefs.getBoolean(MobilePersonal.ALERTS, false)
+            setOnCheckedChangeListener { _, enabled ->
+                prefs.edit().putBoolean(MobilePersonal.ALERTS, enabled).apply()
+                if (enabled && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                    requestDevicePermission(Manifest.permission.POST_NOTIFICATIONS, 13)
+                personal.schedule()
+                if (enabled) scope.launch { personal.pollNotices() }
+            }
+        })
+        val actions = card(body, "Почта и календарь")
+        val result = card(body, "Результат")
+        var loading = false
+        fun run(op: String, id: String = "", message: String = "", show: (JSONObject) -> Unit) {
+            if (loading) return
+            loading = true
+            scope.launch {
+                state("Загрузка…")
+                try {
+                    val response = personal.request(op, id, message)
+                    if (screen == "personal" && result.isAttachedToWindow) { show(response); state("Готово") }
+                } catch (error: CancellationException) { throw error }
+                catch (error: Exception) {
+                    if (result.isAttachedToWindow) state(error.message?.take(280) ?: "Данные недоступны. Проверьте подключение к ПК.")
+                } finally { loading = false }
+            }
+        }
+        fun openLetter(id: String) = run("read", id) { response ->
+            val letter = response.optJSONObject("message") ?: return@run
+            val letterId = letter.optString("id")
+            result.removeAllViews()
+            result.addView(text(letter.optString("subject"), 19f, translate = false))
+            result.addView(text(letter.optString("sender"), 14f, translate = false).apply { setTextColor(secondary) })
+            result.addView(text(letter.optString("body").ifBlank { labels.text("Текст письма недоступен.") }, 15f, translate = false)
+                .apply { setTextIsSelectable(true) })
+            val summary = text("", translate = false)
+            result.addView(button("Кратко пересказать") { run("summary", letterId) { summary.text = it.optString("text") } })
+            result.addView(summary)
+            val instruction = field(result, "Что написать в ответе", "")
+            val draft = EditText(this).apply { setTextColor(ink); background = rounded(this@MainActivity.background); setPadding(dp(10), dp(8), dp(10), dp(8)) }
+            result.addView(button("Подготовить черновик") { run("draft", letterId, instruction.text.toString().take(800)) { draft.setText(it.optString("text")) } })
+            result.addView(draft)
+            result.addView(button("Скопировать черновик") {
+                if (draft.text.isNotBlank()) {
+                    getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(
+                        android.content.ClipData.newPlainText(labels.text("Черновик ответа"), draft.text),
+                    )
+                    state("Скопировано")
+                }
+            })
+        }
+        actions.addView(button("Проверить почту") { run("mail") { response ->
+            result.removeAllViews()
+            result.addView(text(labels.text("Непрочитанных писем") + " · " + response.optInt("unread"), 17f, translate = false))
+            MobilePersonal.items(response, "messages").forEach { letter ->
+                result.addView(button("${letter.optString("subject")} · ${letter.optString("sender")}", translate = false) { openLetter(letter.optString("id")) })
+            }
+        } })
+        actions.addView(button("Последнее письмо") { openLetter("") })
+        actions.addView(button("События на неделю") { run("calendar") { response ->
+            result.removeAllViews()
+            val events = MobilePersonal.items(response, "events")
+            if (events.isEmpty()) result.addView(text("На ближайшую неделю событий нет."))
+            events.forEach { event ->
+                result.addView(text(event.optString("title"), 17f, translate = false).apply { setTypeface(null, Typeface.BOLD) })
+                result.addView(text(personal.eventTime(event), 14f, translate = false).apply { setTextColor(secondary) })
+                val tip = event.optString("tip")
+                if (tip.isNotBlank()) result.addView(text(tip, 14f))
+            }
+        } })
+    }
+
+    private fun startDeskPolling() {
+        deskPoll?.cancel()
+        if (screen != "pc" || deskRefresh == null || !pcLinked()) return
+        val url = base; val token = chat.token; val localNetwork = lan
+        deskPoll = scope.launch {
+            while (isActive && screen == "pc") {
+                if (!deskBusy) {
+                    try {
+                        val result = withContext(Dispatchers.IO) { pc.json(url, "/api/desk", token, lan = localNetwork) }
+                        if (isActive && !deskBusy) deskRefresh?.invoke(result, null)
+                    } catch (error: CancellationException) { throw error }
+                    catch (error: Exception) { deskRefresh?.invoke(null, error.message?.take(100)) }
+                }
+                delay(5000)
+            }
+        }
+    }
+
+    private fun deskAction(action: String, source: String = "", level: Int = 0) {
+        if (deskBusy || !pcLinked()) return
+        deskBusy = true
+        deskPoll?.cancel()
+        val url = base; val token = chat.token; val localNetwork = lan
+        scope.launch {
+            try {
+                val payload = JSONObject().put("action", action).put("source", source).put("volume", level)
+                    .put("request_id", UUID.randomUUID().toString())
+                val result = withContext(Dispatchers.IO) { pc.json(url, "/api/desk", token, payload, localNetwork) }
+                if (!result.optBoolean("ok")) state("ПК не подтвердил действие")
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { fail(error) }
+            finally { deskBusy = false; if (screen == "pc") startDeskPolling() }
+        }
+    }
+
+    private fun filesScreen() {
+        val link = card(body, "Обмен с компьютером")
+        link.addView(text("Только папки обмена Jarvis. Файлы до 16 МБ не запускаются автоматически.", 14f).apply { setTextColor(secondary) })
+        if (!pcLinked()) {
+            link.addView(button("Подключить компьютер") { openPcSetup() })
+            return
+        }
+        fileStatus = text("", 14f).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE; setTextColor(secondary) }
+        link.addView(fileStatus)
+        fileReady = false
+        fileSend = button("Выбрать файл и отправить") {
+            if (fileReady && fileTransfer == null) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE)
+            }, 16)
+        }.apply { isEnabled = false }
+        link.addView(fileSend)
+        link.addView(button("Обновить список") { fileResult = false; loadFiles() })
+        val downloads = card(body, "Файлы с ПК")
+        downloads.addView(text("На компьютере положите нужные файлы в data/phone-files/outbox.", 13f).apply { setTextColor(secondary) })
+        fileRows = column()
+        downloads.addView(fileRows)
+        updateFileUi()
+        loadFiles()
+    }
+
+    private fun updateFileUi() {
+        fileStatus?.text = labels.text(fileState.ifBlank { "Проверяю связь с ПК…" })
+        fileSend?.isEnabled = fileReady && fileTransfer == null
+    }
+
+    private fun loadFiles() {
+        if (screen != "files" || !pcLinked()) return
+        val rows = fileRows ?: return
+        val url = base; val token = chat.token; val localNetwork = lan
+        fileListJob?.cancel()
+        if (fileTransfer == null && !fileResult) fileState = "Проверяю связь с ПК…"
+        updateFileUi()
+        fileListJob = scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val options = pc.json(url, "/api/capabilities", token, lan = localNetwork).optJSONArray("features")
+                    if (options == null || (0 until options.length()).none { options.optString(it) == "phone_files" }) null
+                    else pc.json(url, "/api/files", token, lan = localNetwork).optJSONArray("files")
+                }
+                if (!isActive || rows !== fileRows) return@launch
+                rows.removeAllViews()
+                fileReady = result != null
+                if (result == null) {
+                    rows.addView(text("Включите «Обмен файлами с телефоном» в «Подключения → Телефон» на ПК или обновите Jarvis.", 14f))
+                } else if (result.length() == 0) rows.addView(text("Пока нет доступных файлов.", 14f))
+                else for (i in 0 until minOf(result.length(), 100)) {
+                    val item = result.optJSONObject(i) ?: continue
+                    val name = item.optString("name")
+                    val id = item.optString("id")
+                    if (name.isBlank() || !Regex("[a-f0-9]{64}").matches(id)) continue
+                    val bytes = item.optLong("bytes")
+                    val detail = android.text.format.Formatter.formatShortFileSize(this@MainActivity, bytes)
+                    rows.addView(button("$name · $detail", translate = false) {
+                        if (fileTransfer == null) {
+                            selectedDownload = id
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                type = android.webkit.MimeTypeMap.getSingleton()
+                                    .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
+                                    ?: "application/octet-stream"
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                putExtra(Intent.EXTRA_TITLE, name)
+                            }, 17)
+                        }
+                    })
+                }
+                if (fileTransfer == null && (!fileResult || !fileReady)) fileState = if (fileReady) "Обмен готов" else "Обмен выключен на ПК"
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                if (rows === fileRows) {
+                    fileReady = false
+                    rows.removeAllViews()
+                    fileState = error.message?.take(160) ?: "Не удалось получить файлы с ПК"
+                }
+            } finally { if (rows === fileRows) updateFileUi() }
+        }
+    }
+
+    private fun transferFile(uri: Uri, download: String?) {
+        if (!pcLinked() || fileTransfer != null) return
+        val url = base; val token = chat.token; val localNetwork = lan
+        fileResult = true
+        fileState = if (download == null) "Отправляю файл…" else "Скачиваю файл…"
+        fileTransfer = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val name = runInterruptible(Dispatchers.IO) {
+                    if (download == null) phoneFiles.upload(url, token, localNetwork, uri).optString("name")
+                    else { phoneFiles.download(url, token, localNetwork, download, uri); "" }
+                }
+                fileState = if (download != null) "Файл сохранён на телефоне"
+                    else labels.text("Отправлено на ПК") + ": " + name
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { fileState = error.message?.take(160) ?: "Не удалось передать файл" }
+            finally { fileTransfer = null; updateFileUi() }
+        }
+        updateFileUi()
+        fileTransfer?.start()
+    }
+
     private fun commands() {
         val phone = card(body, "Действия на телефоне")
         phone.addView(text("Попросите открыть приложение, изменить громкость или яркость. Wi-Fi и Bluetooth открывают системное управление.", 14f))
@@ -430,41 +1109,67 @@ class MainActivity : Activity(), RecognitionListener {
             button("Громкость 50") { navigate("home"); send(labels.text("Громкость 50")) },
             button("Открой TikTok") { navigate("home"); send(labels.text("Открой TikTok")) },
         ))
+        phone.addView(row(
+            button("Открой YouTube") { navigate("home"); send(labels.text("Открой YouTube")) },
+            button("Открой Telegram") { navigate("home"); send(labels.text("Открой Telegram")) },
+        ))
         val video = card(body, "Голос в TikTok")
         video.addView(text("«Дальше», «лайк», «в избранное», «поделись» или «репост». Команды работают в открытой ленте TikTok.", 14f))
         video.addView(button(if (TikTokVoiceService.ready()) "Управление TikTok включено" else "Разрешить управление TikTok") {
-            AlertDialog.Builder(this).setTitle(labels.text("Голос в TikTok"))
-                .setMessage(labels.text("Shelter читает кнопки открытого окна TikTok на телефоне и выполняет только явно заданные команды. Содержимое окна остаётся на устройстве. Разрешение можно отозвать в настройках Android."))
-                .setPositiveButton(labels.text("Настройки Android")) { _, _ -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                .setNegativeButton(labels.text("Отмена"), null).show()
+            showTikTokPermission()
         })
         video.addView(button("Включить непрерывное управление") {
-            if (models.wake.isDirectory) allowMicrophone("continuous")
-            else { settingsSection = "voice"; navigate("settings"); state("Скачайте пакет распознавания в настройках голоса.") }
+            allowMicrophone("continuous")
         })
         video.addView(button("Остановить фоновый микрофон") { stopService(Intent(this, WakeService::class.java)) })
         video.addView(text("Режим принимает короткие команды без повторного вызова. Скажите «Стоп» или «Stop» на выбранном языке. Остановить режим также можно в уведомлении.", 13f))
         val box = card(body, if (mode == "pc") "Сценарии компьютера" else "Что можно сказать")
         if (mode == "pc") {
-            if (scenarios.length() == 0) box.addView(text("Подключите ПК. Здесь появятся сценарии с запуском кнопкой.", 13f))
-            for (i in 0 until scenarios.length()) {
-                val item = scenarios.getJSONObject(i)
-                box.addView(button(item.getString("name"), translate = false) {
-                    val execute = { pcPost("/api/run", JSONObject().put("scenario", item.getString("id")).put("confirmed", item.optString("confirm").isNotBlank())) }
-                    if (item.optString("confirm").isBlank()) execute() else AlertDialog.Builder(this).setTitle(item.getString("name")).setMessage(item.getString("confirm"))
-                        .setPositiveButton(labels.text("Выполнить")) { _, _ -> execute() }.setNegativeButton(labels.text("Отмена"), null).show()
-                }, LinearLayout.LayoutParams(-1, dp(52)).apply { bottomMargin = dp(6) })
-            }
+            scenarioRows = column().also { rows -> box.addView(rows); renderScenarios(rows) }
         } else listOf("Который час", "Какая сегодня дата", "Запомни, что я люблю кофе", "Что ты помнишь").forEach { phrase ->
             box.addView(button(phrase) { navigate("home"); send(labels.text(phrase)) })
         }
     }
 
+    private fun renderScenarios(rows: LinearLayout) {
+        rows.removeAllViews()
+        if (scenarios.length() == 0) {
+            rows.addView(text(if (pcLinked()) "Готовые сценарии появятся здесь после синхронизации с ПК."
+                else "Подключите ПК. Здесь появятся сценарии с запуском кнопкой.", 14f).apply { setTextColor(secondary) })
+        }
+        for (i in 0 until scenarios.length()) {
+                val item = scenarios.getJSONObject(i)
+            val name = item.getString("name")
+            val confirmation = item.optString("confirm")
+            rows.addView(button(name, translate = false) {
+                val execute = { pcPost("/api/run", JSONObject()
+                    .put("scenario", item.getString("id")).put("confirmed", confirmation.isNotBlank())) }
+                if (confirmation.isBlank()) execute()
+                else AlertDialog.Builder(this).setTitle(name).setMessage(confirmation)
+                    .setPositiveButton(labels.text("Выполнить")) { _, _ -> execute() }
+                    .setNegativeButton(labels.text("Отмена"), null).show()
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        }
+    }
+
     private fun character() {
-        val preview = CompanionStage(this, panel, ink, accent).apply {
+        val preview = CompanionStage(this, palette).apply {
             render(labels.text("Проведите, чтобы повернуть модель. Нажмите, чтобы она помахала."), false)
         }
         body.addView(preview, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        body.addView(button("Показать сердечко") { preview.motion("heart") }.apply {
+            isEnabled = avatar.animations && ValueAnimator.areAnimatorsEnabled()
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        body.addView(button("Другие жесты") {
+            val motions = listOf("heart-cheek" to "Сердечко у щеки", "heart-send" to "Послать сердечко",
+                "wave" to "Помахать правой рукой", "wave-left" to "Помахать левой рукой",
+                "wave-high" to "Помахать над головой", "wave-both" to "Помахать двумя руками", "hem" to "Жест у края наряда")
+            AlertDialog.Builder(this).setTitle("OpenANI-1")
+                .setItems(motions.map { labels.text(it.second) }.toTypedArray()) { _, index ->
+                    preview.motion("openani-" + motions[index].first)
+                }.show()
+        }.apply { isEnabled = avatar.animations && ValueAnimator.areAnimatorsEnabled() },
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         val choices = card(body, "Модель")
         val preset = row()
         for ((key, title) in listOf("yuki" to "Юки", "manju" to "Мандзю")) {
@@ -480,6 +1185,34 @@ class MainActivity : Activity(), RecognitionListener {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 12)
         })
         choices.addView(text("Юки © pixiv Inc. · Мандзю © MinaraiNyanko", 12f, translate = false).apply { setTextColor(secondary) })
+        val catalog = card(body, "Каталог 3D-персонажей")
+        for (model in avatar.catalog) {
+            val installed = avatar.modelFile(model.id)?.isFile == true
+            catalog.addView(text("${labels.text(model.name)} · ${model.author}", 13f, translate = false).apply {
+                setTextColor(secondary)
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(4) })
+            catalog.addView(button(when {
+                avatar.selected == model.id -> "Выбран"
+                installed -> "Выбрать"
+                avatarDownloadId == model.id -> "Отменить загрузку"
+                else -> "Скачать"
+            }) {
+                when {
+                    installed -> { avatar.select(model.id); build() }
+                    avatarDownloadId == model.id -> avatarDownload?.cancel()
+                    else -> downloadAvatar(model)
+                }
+            }.apply {
+                isEnabled = avatar.selected != model.id && (avatarDownloadId == null || avatarDownloadId == model.id)
+                contentDescription = "${text} ${labels.text(model.name)}"
+            })
+            if (avatarStatusModel == model.id && avatarDownloadMessage.isNotBlank()) {
+                avatarDownloadStatus = text(avatarDownloadMessage, 13f, translate = false).apply {
+                    setTextColor(secondary)
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                }.also(catalog::addView)
+            }
+        }
         val behavior = card(body, "Анимации и окно")
         behavior.addView(checkbox().apply {
             text = labels.text("Анимации персонажа"); setTextColor(ink)
@@ -490,7 +1223,62 @@ class MainActivity : Activity(), RecognitionListener {
             }
         })
         behavior.addView(overlayToggle())
-        behavior.addView(text("Перетащите окно за верхнюю ручку. Крестик скрывает персонажа, микрофон останавливается в уведомлении.", 13f).apply { setTextColor(secondary) })
+        behavior.addView(checkbox().apply {
+            text = labels.text("Инерция и реакция на касание"); setTextColor(ink)
+            isChecked = avatar.physics
+            setOnCheckedChangeListener { _, enabled ->
+                prefs.edit().putBoolean("mobile_avatar_physics", enabled).apply()
+                build()
+            }
+        })
+        behavior.addView(checkbox().apply {
+            text = labels.text("Гулять по экрану в режиме ожидания")
+            isChecked = prefs.getBoolean(CompanionOverlay.ROAM, false)
+            setOnCheckedChangeListener { _, enabled -> prefs.edit().putBoolean(CompanionOverlay.ROAM, enabled).apply() }
+        })
+        behavior.addView(button("Запустить персонажа поверх приложений") { allowMicrophone("screen") })
+        behavior.addView(text("Перетащите персонажа, чтобы переместить его. Нажмите для жеста или удерживайте, чтобы скрыть. Завершить сеанс можно в уведомлении.", 13f).apply { setTextColor(secondary) })
+    }
+
+    private fun downloadAvatar(model: CatalogAvatar) {
+        if (avatarDownloadId != null) return
+        avatarDownloadId = model.id
+        avatarStatusModel = model.id
+        avatarDownloadMessage = labels.text("Загрузка…")
+        avatarDownload = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    var displayed = -10
+                    avatar.download(model) { transferred ->
+                        val percent = (transferred * 100 / model.bytes).toInt()
+                        if (percent >= displayed + 10) {
+                            displayed = percent
+                            runOnUiThread {
+                                if (avatarDownloadId == model.id && !isDestroyed) {
+                                    avatarDownloadMessage = "${labels.text("Загрузка…")} $percent%"
+                                    avatarDownloadStatus?.text = avatarDownloadMessage
+                                }
+                            }
+                        }
+                    }
+                }
+                avatar.select(model.id)
+                avatarDownloadMessage = labels.text("Персонаж скачан")
+            } catch (_: CancellationException) {
+                avatarDownloadMessage = labels.text("Загрузка отменена.")
+            } catch (error: Exception) {
+                avatarDownloadMessage = error.message ?: labels.text("Не удалось скачать VRM.")
+                if (!isFinishing && !isDestroyed && screen == "character") {
+                    android.widget.Toast.makeText(this@MainActivity, avatarDownloadMessage, android.widget.Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                avatarDownloadId = null
+                avatarDownload = null
+                if (!isFinishing && !isDestroyed && screen == "character") build()
+            }
+        }
+        avatarDownload?.start()
+        build()
     }
 
     private fun overlayToggle() = checkbox().apply {
@@ -500,31 +1288,41 @@ class MainActivity : Activity(), RecognitionListener {
         setOnCheckedChangeListener { _, enabled ->
             prefs.edit().putBoolean(CompanionOverlay.PREFERENCE, enabled).apply()
             if (enabled && !Settings.canDrawOverlays(this@MainActivity)) {
-                val permission = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                runCatching { startActivity(permission) }.onFailure { state("Разрешение наложения недоступно") }
+                openPermissionSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
             updateWakeUi()
         }
     }
     private fun settings() {
-        fun section(id: String, label: String) = button(label) {
-            if (settingsSection != id) { settingsSection = id; build() }
-        }.apply { selectedStyle(settingsSection == id) }
-        body.addView(row(section("connection", "Модели"), section("voice", "Голос"), section("app", "Приложение")).apply {
-            background = rounded(panel)
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        if (settingsSection == "overview") {
+            routeRow(body, "Модели и режим", modeTitle(), R.drawable.ic_terminal) { showSettings("connection") }
+            routeRow(body, "Голос и разрешения",
+                if (WakeService.status.value.isBlank()) "Фоновый микрофон выключен" else "Фоновый микрофон включён",
+                R.drawable.ic_mic) { showSettings("voice") }
+            routeRow(body, "Персонаж", "3D-модель и показ поверх приложений", R.drawable.ic_user_round) { navigate("character") }
+            routeRow(body, "Оформление", palette.art.title, R.drawable.ic_settings_2) { showSettings("appearance") }
+            routeRow(body, "Данные и проект", "История, память и ссылки", R.drawable.ic_folder_open) { showSettings("data") }
+        }
         if (downloadState.isNotBlank()) {
             val transfers = card(body, "Загрузки")
             downloadLabel = text(downloadState, 14f).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             transfers.addView(downloadLabel)
             if (downloadJob?.isActive == true) {
-                downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+                downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    progressTintList = ColorStateList.valueOf(accent)
+                    progressBackgroundTintList = ColorStateList.valueOf(withAlpha(secondary, 95))
+                }
                 transfers.addView(downloadProgress)
                 transfers.addView(button("Отменить загрузку") { downloadJob?.cancel() })
             }
         }
-        if (settingsSection == "voice") { voiceSettings(); return }
-        if (settingsSection == "app") { appSettings(); return }
+        when (settingsSection) {
+            "overview" -> return
+            "voice" -> { voiceSettings(); return }
+            "appearance", "app" -> { appearanceSettings(); return }
+            "data" -> { dataSettings(); return }
+        }
         val general = card(body, "Режим помощника")
         val localIssue = models.localIssue()
         val modeNames = listOf("pc" to "Мой компьютер", "cloud" to "Облако", "local" to "На устройстве")
@@ -537,11 +1335,7 @@ class MainActivity : Activity(), RecognitionListener {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (mode != ids[position]) {
-                    stop(false)
-                    stopService(Intent(this@MainActivity, WakeService::class.java))
-                    prefs.edit().putString("mode", ids[position]).apply()
-                    applyTts()
-                    scope.launch { chat.closeLocal() }
+                    selectMode(ids[position])
                     statusText = ""
                     build()
                     startPolling()
@@ -550,24 +1344,8 @@ class MainActivity : Activity(), RecognitionListener {
         }
         if (localIssue != null && mode != "local") general.addView(text(localIssue, 14f).apply { setTextColor(secondary) })
         if (mode == "pc") {
-            val computer = card(body, "Подключить компьютер")
-            computer.addView(text("На ПК откройте «Подключения → Телефон» и создайте код. Для удалённого доступа нужен HTTPS.", 14f))
-            computer.addView(lanChoice())
-            val address = field(computer, "Адрес пульта ПК", base)
-            val code = field(computer, "Одноразовый код из Джарвиса на ПК")
-            computer.addView(button("Подключить по коду") {
-                scope.launch { try {
-                    val url = Endpoints.checked(address.text.toString(), lan)
-                    state("Подключаю компьютер…")
-                    val answer = withContext(Dispatchers.IO) { pc.json(url, "/api/pair", body = JSONObject().put("code", code.text.toString().trim()).put("name", Build.MODEL), lan = lan) }
-                    vault.set("device", answer.getString("token"))
-                    prefs.edit().putString("pc", url).apply()
-                    code.setText("")
-                    navigate("home"); state("Компьютер подключён")
-                    startPolling()
-                } catch (error: Exception) { fail(error) } }
-            })
-            computer.addView(button("Забыть этот ПК") { stop(); vault.set("device", ""); prefs.edit().remove("pc").apply(); scenarios = JSONArray(); remoteMessages = JSONArray(); state("Подключение удалено с телефона. Отозвать устройство можно и на ПК.") })
+            routeRow(body, if (pcLinked()) "Настройки подключения" else "Подключить по QR",
+                if (pcLinked()) "Компьютер подключён" else "Подключите телефон по QR-коду", R.drawable.ic_monitor) { openPcSetup() }
         } else if (mode == "cloud") {
             cloudSettings()
         } else {
@@ -578,31 +1356,78 @@ class MainActivity : Activity(), RecognitionListener {
                     val imported = models.imported.isFile && !prefs.getBoolean("prefer_downloaded_model", false)
                     device.addView(text(if (imported) "Активна импортированная модель" else "Активна Qwen3 0.6B", 14f).apply { setTextColor(accent) })
                 }
-                if (!models.local.isFile) device.addView(button("Скачать Qwen3 0.6B") { download(false) }.apply { isEnabled = downloadJob?.isActive != true })
+                if (!models.local.isFile) device.addView(button("Скачать Qwen3 0.6B") { download(false) }.apply { isEnabled = !transferInProgress })
                 if (models.local.isFile && models.imported.isFile) device.addView(row(
                     button("Использовать Qwen3") { chooseModel(true) },
                     button("Использовать импортированную") { chooseModel(false) },
                 ))
                 device.addView(button("Импортировать .litertlm") {
-                    if (downloadJob?.isActive != true) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    if (!transferInProgress) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE)
                     }, 8)
-                }.apply { isEnabled = downloadJob?.isActive != true })
+                }.apply { isEnabled = !transferInProgress })
             } else {
                 device.addView(text(localIssue, 14f))
             }
         }
     }
 
-    private fun appSettings() {
-        val appearance = card(body, "Оформление")
-        val current = prefs.getString("theme", "system")
-        fun theme(id: String, label: String) = button(label) { prefs.edit().putString("theme", id).apply(); build() }.apply {
-            selectedStyle(current == id)
+    private fun settingsTitle() = when (settingsSection) {
+        "connection" -> "Модели и режим"
+        "voice" -> "Голос и разрешения"
+        "appearance", "app" -> "Оформление"
+        "data" -> "Данные и проект"
+        else -> "Настройки"
+    }
+
+    private fun modeTitle() = when (mode) {
+        "pc" -> "Мой компьютер"
+        "cloud" -> "Облако"
+        else -> "На устройстве"
+    }
+
+    private fun showSettings(section: String) {
+        settingsSection = section
+        openScreen("settings")
+    }
+
+    private fun appearanceSettings() {
+        val appearance = card(body, "Тема")
+        appearance.addView(row(*MobileThemeArt.entries.map { art ->
+            val sample = MobileAppearance.read(this, art.id)
+            button(art.title) { appearancePreference("theme", art.id) }.apply {
+                isSelected = palette.art == art
+                background = ripple(sample.surface(dp(18).toFloat(), dp(if (isSelected) 2 else 1), isSelected), sample.accent)
+                setTextColor(sample.ink)
+                setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                val preview = sample.swatch(dp(5).toFloat(), dp(1)).apply {
+                    setBounds(0, 0, dp(36), dp(21))
+                }
+                setCompoundDrawablesRelative(null, preview, null, null)
+                compoundDrawablePadding = dp(7)
+            }
+        }.toTypedArray()))
+        if (palette.art == MobileThemeArt.CLASSIC) {
+            appearance.addView(text("Цвет акцента", 14f))
+            val chosen = MobileAccent.fromPreference(prefs.getString("theme_accent", null)).id
+            for (pair in MobileAccent.entries.chunked(2)) appearance.addView(row(*pair.map { tone ->
+                button(tone.title) { appearancePreference("theme_accent", tone.id) }.apply {
+                    selectedStyle(chosen == tone.id)
+                    val dot = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(tone.brightColor())
+                        setBounds(0, 0, dp(11), dp(11))
+                    }
+                    setCompoundDrawablesRelative(dot, null, null, null)
+                    compoundDrawablePadding = dp(6)
+                }
+            }.toTypedArray()))
         }
-        appearance.addView(row(theme("system", "Как в системе"), theme("dark", "Тёмная"), theme("light", "Светлая")))
-        appearance.addView(text("Язык интерфейса", 14f))
-        appearance.addView(languageChoice())
+        card(body, "Язык интерфейса").addView(languageChoice())
+    }
+
+    private fun dataSettings() {
         val memory = card(body, "Память телефона")
         db.facts().forEach { (id, fact) ->
             memory.addView(text(fact, 13f, translate = false))
@@ -624,19 +1449,20 @@ class MainActivity : Activity(), RecognitionListener {
         ))
     }
 
+    private fun appearancePreference(key: String, value: String) {
+        val offset = timeline.scrollY
+        prefs.edit().putString(key, value).apply()
+        build()
+        val scroll = timeline
+        scroll.post { scroll.scrollTo(0, offset) }
+    }
+
     private fun openProjectLink(url: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: ActivityNotFoundException) {
             state("Не удалось открыть ссылку.")
         }
-    }
-
-    private fun lanChoice() = checkbox().apply {
-        text = labels.text("Разрешить HTTP в доверенной домашней сети")
-        setTextColor(ink)
-        isChecked = lan
-        setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("lan", on).apply() }
     }
 
     private fun languageChoice() = row(
@@ -659,6 +1485,19 @@ class MainActivity : Activity(), RecognitionListener {
     }
 
     private fun voiceSettings() {
+        val permissions = card(body, "Разрешения телефона")
+        val micAllowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        permissions.addView(text(if (micAllowed) "Микрофон разрешён." else "Микрофон нужен для голосовых команд.", 14f))
+        if (!micAllowed) permissions.addView(button("Разрешить микрофон") { allowMicrophone("permission") })
+        if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            permissions.addView(text("Уведомление показывает, когда работает фоновый микрофон, и позволяет его выключить.", 14f))
+            permissions.addView(button("Разрешить уведомления") {
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    voicePermissionAction = "permission_notification"
+                    requestDevicePermission(Manifest.permission.POST_NOTIFICATIONS, 9)
+                } else openNotificationSettings()
+            })
+        }
         val voice = card(body, "Голос и микрофон")
         voice.addView(checkbox().apply {
             text = labels.text("Озвучивать ответы на телефоне"); setTextColor(ink)
@@ -684,11 +1523,16 @@ class MainActivity : Activity(), RecognitionListener {
         }
         voice.addView(text("Фоновый режим"))
         voice.addView(overlayToggle())
+        if (prefs.getBoolean(CompanionOverlay.PREFERENCE, false) && !Settings.canDrawOverlays(this)) {
+            voice.addView(button("Разрешить показ поверх приложений") {
+                openPermissionSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            })
+        }
         voice.addView(text("Персонаж появляется во время команды или непрерывного управления. Без разрешения Android остаётся уведомление.", 14f).apply { setTextColor(secondary) })
         val language = models.wakeLanguage
         voice.addView(text("Язык фонового распознавания", 14f))
         val recognition = choice("Язык фонового распознавания", WakeLanguage.entries.map { it.label }, language.ordinal)
-        recognition.isEnabled = downloadJob?.isActive != true
+        recognition.isEnabled = !transferInProgress
         voice.addView(recognition)
         recognition.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -706,7 +1550,7 @@ class MainActivity : Activity(), RecognitionListener {
         voice.addView(text(callHint, 14f).apply { setTextColor(secondary) })
         voice.addView(text("Дождитесь сигнала и произнесите просьбу. Запись обрабатывается на телефоне. Текст команды получает выбранный режим. Сеанс длится до 30 минут. Остановить его можно в уведомлении.", 14f).apply { setTextColor(secondary) })
         if (!models.wake.isDirectory) voice.addView(button(language.downloadLabel) { download(true) }.apply {
-            isEnabled = downloadJob?.isActive != true
+            isEnabled = !transferInProgress
         }) else {
             wakeButton = button("Включить фоновый микрофон") {
                 if (WakeService.status.value.isNotBlank()) stopService(Intent(this, WakeService::class.java))
@@ -729,16 +1573,22 @@ class MainActivity : Activity(), RecognitionListener {
             visibility = if (current.isNotBlank() || screen == "settings") View.VISIBLE else View.GONE
         }
         wakeButton?.text = labels.text(if (current.isBlank()) "Включить фоновый микрофон" else "Остановить фоновый микрофон")
+        updateStopAction()
+    }
+
+    private fun updateStopAction() {
+        stopButton?.visibility = if (panelActive || WakeService.status.value.isNotBlank()) View.VISIBLE else View.GONE
     }
 
     private fun download(wake: Boolean) {
-        if (downloadJob?.isActive == true) return
+        if (transferInProgress) return
         val language = models.wakeLanguage
         downloadState = "Подготовка загрузки…"
         downloadJob = scope.launch(start = CoroutineStart.LAZY) {
+            val transfer = coroutineContext.job
             val progress: (Int) -> Unit = { percent ->
                 runOnUiThread {
-                    if (downloadJob?.isActive == true) {
+                    if (downloadJob === transfer && transfer.isActive) {
                         downloadState = if (percent == 100) "Проверяю модель…" else "Загрузка · $percent%"
                         downloadLabel?.text = labels.text(downloadState)
                         downloadProgress?.progress = percent
@@ -784,7 +1634,11 @@ class MainActivity : Activity(), RecognitionListener {
         val endpoint = field(service, "Базовый адрес API", savedAddress.ifBlank { providers.values.first() })
         val key = field(service, "API-ключ", vault.get("cloud"), true)
         val model = field(service, "ID модели", prefs.getString("model", "").orEmpty())
-        service.addView(lanChoice())
+        val allowCloudHttp = checkbox().apply {
+            text = labels.text("Разрешить HTTP в доверенной домашней сети")
+            isChecked = prefs.getBoolean("lan", false)
+        }
+        service.addView(allowCloudHttp)
         var current = start
         selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -798,7 +1652,7 @@ class MainActivity : Activity(), RecognitionListener {
         }
         service.addView(button("Сохранить подключение") {
             try {
-                val url = Endpoints.checked(endpoint.text.toString(), lan)
+                val url = Endpoints.checked(endpoint.text.toString(), allowCloudHttp.isChecked)
                 val keyText = key.text.toString().trim()
                 require(model.text.isNotBlank() && keyText.isNotBlank()) { "Укажите API-ключ и ID модели" }
                 require(savedAddress.isBlank() || Endpoints.sameOrigin(savedAddress, url) || keyText != vault.get("cloud")) {
@@ -806,7 +1660,8 @@ class MainActivity : Activity(), RecognitionListener {
                 }
                 stop(false)
                 vault.set("cloud", keyText)
-                prefs.edit().putString("cloud", url).putString("model", model.text.toString().trim()).apply()
+                prefs.edit().putString("cloud", url).putString("model", model.text.toString().trim())
+                    .putBoolean("pc_lan", lan).putBoolean("lan", allowCloudHttp.isChecked).apply()
                 screen = "home"
                 build()
                 state("Облачная модель настроена")
@@ -816,13 +1671,17 @@ class MainActivity : Activity(), RecognitionListener {
 
     private fun startPolling() {
         polling?.cancel()
-        if (mode != "pc" || vault.get("device").isEmpty() || base.isEmpty()) return
+        if ((!chatScreen() && screen != "commands") || mode != "pc" || vault.get("device").isEmpty() || base.isEmpty()) return
         polling = scope.launch {
             while (isActive && mode == "pc") {
                 try {
                     val answer = withContext(Dispatchers.IO) { pc.json(base, "/api/state", vault.get("device"), lan = lan) }
                     if (!isActive) break
-                    scenarios = answer.optJSONArray("scenarios") ?: JSONArray()
+                    val latestScenarios = answer.optJSONArray("scenarios") ?: JSONArray()
+                    if (latestScenarios.toString() != scenarios.toString()) {
+                        scenarios = latestScenarios
+                        scenarioRows?.let(::renderScenarios)
+                    }
                     val next = answer.optJSONArray("messages") ?: JSONArray()
                     if (next.toString() != remoteMessages.toString()) { remoteMessages = next; renderRemote() }
                     val speaking = answer.optBoolean("speaking")
@@ -852,7 +1711,8 @@ class MainActivity : Activity(), RecognitionListener {
         generation++; requestJob?.cancel(); chat.cancel(); sound.stop(); tts?.stop(); recognizer?.cancel()
         if (remote) stopService(Intent(this, WakeService::class.java))
         if (remote && mode == "pc" && vault.get("device").isNotEmpty()) pcPost("/api/interrupt", JSONObject())
-        if (remote) { state("Остановлено"); companion("Готова помочь", false) }
+        if (remote) state("Остановлено")
+        companion("Готова помочь", false)
     }
     private fun send(raw: String) {
         val question = raw.trim()
@@ -863,7 +1723,7 @@ class MainActivity : Activity(), RecognitionListener {
         if (question.length > limit) { state("Фраза слишком длинная для выбранного режима: максимум $limit знаков"); return }
         input.setText("")
         draft = ""
-        val device = DeviceCommandParser.parse(question)
+        val device = if (selected == "pc" && pcTask) null else DeviceCommandParser.parse(question)
         if (device != null) {
             stop(false)
             when (device) {
@@ -885,8 +1745,32 @@ class MainActivity : Activity(), RecognitionListener {
             }
             return
         }
+        val personalOp = MobilePersonal.command(question)
+        if (personalOp != null) {
+            stop(false)
+            companion("Готовлю ответ")
+            val output = line("assistant", labels.text("Загрузка…"))
+            scrollChat()
+            requestJob = scope.launch {
+                try {
+                    val reply = personal.answer(personalOp)
+                    output.text = reply
+                    state("Готово")
+                    speak(reply)
+                } catch (error: CancellationException) { throw error }
+                catch (error: Exception) {
+                    output.text = error.message?.take(280) ?: labels.text("Данные недоступны. Проверьте подключение к ПК.")
+                    companion("Готова помочь", false)
+                }
+            }
+            return
+        }
         stopService(Intent(this, WakeService::class.java))
         if (mode == "pc") {
+            if (!pcLinked()) {
+                state("Сначала подключите ПК по QR или коду")
+                return
+            }
             companion("Готовлю ответ")
             val audio = prefs.getBoolean("speak", true)
             pcPost("/api/ask", JSONObject().put("text", question).put("audio", audio), audio)
@@ -902,7 +1786,7 @@ class MainActivity : Activity(), RecognitionListener {
         if (context.isEmpty()) messages.removeAllViews()
         line("user", question)
         val output = line("assistant", labels.text("Думаю…"))
-        timeline.post { timeline.fullScroll(View.FOCUS_DOWN) }
+        scrollChat()
         requestJob = scope.launch { try {
             state(if (selected == "local") "Модель думает на телефоне…" else "Обращаюсь к выбранному облаку…")
             val facts = db.facts().joinToString("\n") { it.second }.take(if (selected == "local") 1500 else 3000)
@@ -942,27 +1826,267 @@ class MainActivity : Activity(), RecognitionListener {
         allowMicrophone("single")
     }
 
-    private fun allowMicrophone(action: String) {
-        voicePermissionAction = action
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7)
+    private fun pairScreen() {
+        val computer = card(body, if (pcLinked()) "Заменить подключение" else "Сопряжение по QR")
+        computer.addView(text("На компьютере откройте «Подключения → Телефон → Показать QR и код».", 16f))
+        computer.addView(text("Для подключения по домашней сети используйте один Wi-Fi или роутер.", 14f).apply {
+            setTextColor(secondary)
+        })
+        computer.addView(primary("Сканировать QR с ПК") { openPairScanner() }.apply {
+            leadingIcon(R.drawable.ic_scan_line, palette.accentInk, 20)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        computer.addView(button("Открыть QR с фото") { openPairPhoto() },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val manual = column().apply { visibility = if (manualPair) View.VISIBLE else View.GONE }
+        fun manualLabel() = if (manualPair) "Скрыть ручной ввод" else "Ввести адрес и код вручную"
+        val manualToggle = button(manualLabel()) {}.apply {
+            setOnClickListener {
+                manualPair = !manualPair
+                manual.visibility = if (manualPair) View.VISIBLE else View.GONE
+                text = labels.text(manualLabel())
+            }
+        }
+        computer.addView(manualToggle, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        computer.addView(manual)
+        val address = field(manual, "Адрес пульта ПК", base).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+            hint = "http://192.168.1.10:8765"
+        }
+        val code = field(manual, "Одноразовый код из Джарвиса на ПК").apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            hint = "000000"
+        }
+        val allowLan = checkbox().apply {
+            text = labels.text("Разрешить HTTP в доверенной домашней сети")
+            isChecked = lan
+        }
+        manual.addView(allowLan)
+        address.nextFocusForwardId = code.id
+        address.nextFocusDownId = code.id
+        lateinit var pairButton: Button
+        pairButton = button("Подключить по коду") {
+            val digits = code.text.toString().trim()
+            if (!Regex("[0-9]{6}").matches(digits)) {
+                code.error = labels.text("Введите шесть цифр с экрана ПК.")
+                return@button
+            }
+            val endpoint = runCatching { Endpoints.checked(address.text.toString(), allowLan.isChecked) }.getOrElse {
+                address.error = labels.text(it.message.orEmpty())
+                return@button
+            }
+            if (!pairButton.isEnabled || pairing) return@button
+            pairButton.isEnabled = false
+            getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.hideSoftInputFromWindow(code.windowToken, 0)
+            pairComputer(endpoint, digits, allowLan.isChecked) { success ->
+                if (success) code.setText("")
+                pairButton.isEnabled = true
+            }
+        }
+        code.setOnEditorActionListener { _, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) { pairButton.performClick(); true } else false
+        }
+        manual.addView(pairButton)
+        if (pcLinked()) computer.addView(button("Забыть этот ПК") {
+            if (pairing) return@button
+            AlertDialog.Builder(this).setTitle(labels.text("Забыть этот ПК"))
+                .setMessage(labels.text("Подключение удалится с телефона. Отозвать устройство можно и на ПК."))
+                .setPositiveButton(labels.text("Забыть")) { _, _ ->
+                    stop()
+                    vault.set("device", "")
+                    prefs.edit().remove("pc").apply()
+                    personal.schedule()
+                    scenarios = JSONArray()
+                    remoteMessages = JSONArray()
+                    navigate("pc")
+                    state("Подключение удалено с телефона. Отозвать устройство можно и на ПК.")
+                }.setNegativeButton(labels.text("Отмена"), null).show()
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+    }
+
+    private fun pairingScreen() = screen == "pair"
+
+    private fun openPairScanner() {
+        if (!pairingScreen() || pairing) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            state("Камера недоступна. Откройте QR с фото или введите код.")
             return
         }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestDevicePermission(Manifest.permission.CAMERA, cameraPairPermission)
+            return
+        }
+        val scan = com.journeyapps.barcodescanner.ScanOptions().apply {
+            setCaptureActivity(QrPairCaptureActivity::class.java)
+            setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+            setPrompt(labels.text("Наведите камеру на QR-код на экране Jarvis"))
+            setBeepEnabled(false)
+            setBarcodeImageEnabled(false)
+            setOrientationLocked(false)
+            setTimeout(60_000L)
+        }
+        runCatching {
+            startActivityForResult(scan.createScanIntent(this), cameraPairResult)
+        }.onFailure { state("Камера недоступна. Откройте QR с фото или введите код.") }
+    }
+
+    private fun openPairPhoto() {
+        if (!pairingScreen() || pairing) return
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                startActivityForResult(Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*"), photoPairResult)
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Older vendor builds may not provide the system photo picker.
+            }
+        }
+        runCatching {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                .addCategory(Intent.CATEGORY_OPENABLE), photoPairResult)
+        }.onFailure { state("Системный выбор фото недоступен. Введите код вручную.") }
+    }
+
+    private fun confirmPairQr(payload: String?) {
+        if (!pairingScreen() || pairing || isFinishing || isDestroyed) return
+        val qr = payload?.let(PairingQr::parse)
+        if (qr == null) {
+            state("Это не QR-код сопряжения Jarvis. Создайте новый на ПК или введите код.")
+            return
+        }
+        val explanation = if (qr.lan)
+            "HTTP не шифрует код и запросы. Подключайтесь только к своему ПК в доверенной сети."
+        else "Подключайтесь только к своему компьютеру. Проверьте адрес на экране Jarvis."
+        val message = buildString {
+            append(qr.endpoint)
+            append("\n\n")
+            append(labels.text(explanation))
+            if (pcLinked()) {
+                append("\n\n")
+                append(labels.text("Это заменит текущее подключение на телефоне."))
+            }
+        }
+        AlertDialog.Builder(this).setTitle(labels.text("Сопряжение по QR"))
+            .setMessage(message)
+            .setPositiveButton(labels.text(if (qr.lan) "Разрешить HTTP и подключить" else "Подключить")) { _, _ ->
+                pairComputer(qr.endpoint, qr.code, qr.lan)
+            }
+            .setNegativeButton(labels.text("Отмена"), null).show()
+    }
+
+    private fun pairComputer(address: String, digits: String, localNetwork: Boolean,
+                             onFinished: (Boolean) -> Unit = {}) {
+        if (pairing || !pairingScreen()) { onFinished(false); return }
+        pairing = true
+        scope.launch {
+            var success = false
+            try {
+                val url = Endpoints.checked(address, localNetwork)
+                state("Подключаю компьютер…")
+                val answer = withContext(Dispatchers.IO) {
+                    pc.json(url, "/api/pair", body = JSONObject().put("code", digits).put("name", Build.MODEL), lan = localNetwork)
+                }
+                ensureActive()
+                if (!pairingScreen()) return@launch
+                val token = answer.getString("token")
+                require(Regex("[A-Za-z0-9_-]{20,128}").matches(token))
+                vault.set("device", token)
+                val settings = prefs.edit().putString("pc", url)
+                settings.putBoolean("pc_lan", localNetwork).apply()
+                scenarios = JSONArray()
+                remoteMessages = JSONArray()
+                personal.schedule()
+                success = true
+                if (pairReturn == "welcome") finishOnboarding("pc")
+                navigate(if (mode == "pc") "home" else "pc")
+                state("Компьютер подключён")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (pairingScreen()) {
+                    val detail = error.message.orEmpty().take(180)
+                    state(labels.text("Не удалось подключиться. Проверьте сеть и обновите код на ПК.") +
+                        if (detail.isBlank()) "" else "\n${labels.text(detail)}")
+                }
+            } finally {
+                pairing = false
+                onFinished(success)
+            }
+        }
+    }
+
+    private fun openPermissionSettings(intent: Intent) {
+        refreshPermissionsOnResume = true
+        runCatching { startActivity(intent) }.onFailure {
+            refreshPermissionsOnResume = false
+            state("Не удалось открыть настройки разрешений Android.")
+        }
+    }
+
+    private fun openNotificationSettings() = openPermissionSettings(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+    )
+
+    private fun showTikTokPermission() {
+        AlertDialog.Builder(this).setTitle(labels.text("Голос в TikTok"))
+            .setMessage(labels.text("Shelter читает кнопки открытого окна TikTok на телефоне и выполняет только явно заданные команды. Содержимое окна остаётся на устройстве. Разрешение можно отозвать в настройках Android."))
+            .setPositiveButton(labels.text("Настройки Android")) { _, _ ->
+                openPermissionSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            .setNegativeButton(labels.text("Отмена"), null).show()
+    }
+
+    private fun requestDevicePermission(permission: String, request: Int) {
+        val asked = "requested:$permission"
+        if (prefs.getBoolean(asked, false) && !shouldShowRequestPermissionRationale(permission)) {
+            AlertDialog.Builder(this).setTitle(labels.text("Разрешения телефона"))
+                .setMessage(labels.text("Разрешение можно включить на странице Shelter в настройках Android."))
+                .setPositiveButton(labels.text("Настройки Android")) { _, _ ->
+                    if (request == 9 || request == 13) openNotificationSettings()
+                    else openPermissionSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton(labels.text("Отмена"), null).show()
+        } else {
+            prefs.edit().putBoolean(asked, true).apply()
+            requestPermissions(arrayOf(permission), request)
+        }
+    }
+
+    private fun allowMicrophone(action: String) {
+        if (action == "continuous" && !TikTokVoiceService.ready()) { showTikTokPermission(); return }
+        if (action in setOf("wake", "continuous", "screen") && !models.wake.isDirectory) {
+            showSettings("voice")
+            state("Скачайте пакет распознавания в настройках голоса.")
+            return
+        }
+        if (action == "screen" && !Settings.canDrawOverlays(this)) {
+            voicePermissionAction = action
+            resumeScreenAfterOverlay = true
+            openPermissionSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        voicePermissionAction = action
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestDevicePermission(Manifest.permission.RECORD_AUDIO, 7)
+            return
+        }
+        if (action == "permission") return
         if (action == "single") { listenOnce(); return }
-        if (!models.wake.isDirectory) { state("Скачайте пакет распознавания в настройках голоса."); return }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9)
+            requestDevicePermission(Manifest.permission.POST_NOTIFICATIONS, 9)
             return
         }
         if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
             state("Для фонового режима включите уведомления Джарвиса в настройках Android.")
+            openNotificationSettings()
             return
         }
-        if (action != "continuous" && (mode == "pc" && chat.token.isBlank() || mode == "cloud" && prefs.getString("cloud", "").isNullOrBlank())) {
+        if (action !in setOf("continuous", "screen") && (mode == "pc" && chat.token.isBlank() || mode == "cloud" && prefs.getString("cloud", "").isNullOrBlank())) {
             state("Сначала настройте выбранный режим помощника.")
             return
         }
-        if (requestJob?.isActive == true || downloadJob?.isActive == true) {
+        if (requestJob?.isActive == true || transferInProgress) {
             state("Дождитесь ответа или окончания загрузки.")
             return
         }
@@ -973,10 +2097,17 @@ class MainActivity : Activity(), RecognitionListener {
         scope.launch {
             chat.closeLocal()
             if (!hasWindowFocus()) { state("Включите фоновый микрофон из открытого приложения."); return@launch }
-            try { startForegroundService(Intent(this@MainActivity, WakeService::class.java).apply {
-                if (action == "continuous") this.action = WakeService.CONTINUOUS
-            }) }
-            catch (_: IllegalStateException) { state("Включите фоновый микрофон из открытого приложения.") }
+            try {
+                if (action == "screen") prefs.edit().putBoolean(CompanionOverlay.PREFERENCE, true).apply()
+                startForegroundService(Intent(this@MainActivity, WakeService::class.java).apply {
+                    if (action == "continuous") this.action = WakeService.CONTINUOUS
+                    if (action == "screen") this.action = WakeService.SCREEN_COMPANION
+                })
+                if (action == "screen") {
+                    val ready = withTimeoutOrNull(20_000) { WakeService.status.first { it in setOf(WakeService.WAITING, WakeService.WAITING_EN, WakeService.HANDS_FREE) } }
+                    if (ready != null && hasWindowFocus()) moveTaskToBack(true)
+                }
+            } catch (_: IllegalStateException) { state("Включите фоновый микрофон из открытого приложения.") }
             catch (_: SecurityException) { state("Android не разрешил фоновый микрофон.") }
         }
     }
@@ -1007,6 +2138,16 @@ class MainActivity : Activity(), RecognitionListener {
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grants)
+        if (requestCode == cameraPairPermission) {
+            if (permissions.firstOrNull() == Manifest.permission.CAMERA &&
+                grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) openPairScanner()
+            else state("Камера не разрешена. Откройте QR с фото или введите код.")
+            return
+        }
+        if (requestCode == 13) {
+            if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) scope.launch { personal.pollNotices() }
+            return
+        }
         if (requestCode == 10) {
             if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) scope.launch {
                 state(deviceActions.perform(DeviceCommand.Bluetooth(true)))
@@ -1015,9 +2156,17 @@ class MainActivity : Activity(), RecognitionListener {
         }
         if (requestCode != 7 && requestCode != 9) return
         if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            if (voicePermissionAction != "single") state("Разрешение получено. Нажмите кнопку фонового режима ещё раз.")
-            else listenOnce()
-        } else state(if (requestCode == 9) "Для фонового режима нужны уведомления." else "Микрофон недоступен. Можно написать текстом.")
+            if (voicePermissionAction == "permission_notification") {
+                voicePermissionAction = ""
+                if (screen == "settings") build()
+            } else {
+                resumeVoiceAfterPermission = true
+                window.decorView.post { resumeAfterPermission() }
+            }
+        } else {
+            voicePermissionAction = ""
+            state(if (requestCode == 9) "Для фонового режима нужны уведомления." else "Микрофон недоступен. Можно написать текстом.")
+        }
     }
     override fun onReadyForSpeech(params: Bundle?) { state("Говорите просьбу"); companion("Слушаю") }
     override fun onBeginningOfSpeech() { state("Слышу вас…") }
@@ -1028,13 +2177,45 @@ class MainActivity : Activity(), RecognitionListener {
         companion("Готова помочь", false)
         state(if (error in listOf(SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) "Не расслышал. Нажмите «Говорить» ещё раз." else "Распознавание недоступно (код $error). Можно написать текстом.")
     }
-    override fun onResults(results: Bundle?) { if (screen != "home") return; results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { input.setText(it); send(it) } }
-    override fun onPartialResults(results: Bundle?) { results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { if (screen == "home") input.setText(it) } }
+    override fun onResults(results: Bundle?) { if (!chatScreen()) return; results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { input.setText(it); send(it) } }
+    override fun onPartialResults(results: Bundle?) { results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { if (chatScreen()) input.setText(it) } }
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     @Deprecated("Platform callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == cameraPairResult) {
+            if (resultCode == RESULT_OK && pairingScreen()) {
+                val result = com.journeyapps.barcodescanner.ScanIntentResult.parseActivityResult(resultCode, data)
+                if (result.formatName == com.journeyapps.barcodescanner.ScanOptions.QR_CODE) confirmPairQr(result.contents)
+                else confirmPairQr(null)
+            }
+            return
+        }
+        if (requestCode == photoPairResult) {
+            if (resultCode == RESULT_OK && pairingScreen()) {
+                val source = data?.data ?: return
+                scope.launch {
+                    try {
+                        val payload = runInterruptible(Dispatchers.IO) { QrPairImages.decode(contentResolver, source) }
+                        confirmPairQr(payload)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        if (pairingScreen()) state("Не удалось прочитать QR с фото. Выберите более чёткое изображение.")
+                    }
+                }
+            }
+            return
+        }
+        if (requestCode in 16..17) {
+            val id = selectedDownload
+            selectedDownload = ""
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null && (requestCode == 16 || id.isNotBlank()))
+                transferFile(uri, if (requestCode == 17) id else null)
+            return
+        }
         if (requestCode == 12 && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             state("Загружаю 3D…")
@@ -1050,7 +2231,7 @@ class MainActivity : Activity(), RecognitionListener {
         }
         if (requestCode != 8 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
-        if (downloadJob?.isActive == true || models.localIssue() != null) return
+        if (transferInProgress || models.localIssue() != null) return
         downloadState = "Копирую модель на телефон…"
         downloadJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -1059,7 +2240,7 @@ class MainActivity : Activity(), RecognitionListener {
                 chat.closeLocal()
                 withContext(Dispatchers.IO) {
                 val folder = File(filesDir, "models").apply { mkdirs() }
-                val partial = File(folder, "assistant.import.litertlm")
+                val partial = File.createTempFile("assistant.import-", ".litertlm", folder)
                 try {
                     val stream = requireNotNull(contentResolver.openInputStream(uri)) { "Не удалось открыть выбранный файл." }
                     stream.use { source -> partial.outputStream().use { output ->

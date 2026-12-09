@@ -13,6 +13,7 @@
   import VoskRecovery from "../components/VoskRecovery.svelte";
   import { app, get, set, saveNow, toastError, refreshStatus } from "../lib/store.svelte";
   import { api, on, type AudioDevice, type Hardware, type SetupEvent } from "../lib/api";
+  import { piperLabels, piperVoices } from "../lib/voiceLabels";
 
   const steps = ["Знакомство", "Компьютер", "Установка", "Микрофон", "Голос", "О вас", "Готово"];
   let step = $state(0);
@@ -42,12 +43,13 @@
   let modelMode = $state<"local" | "later">("local");
   let city = $state("");
   let unlisten: (() => void) | undefined;
+  let disposed = false;
   const navigationDisabled = $derived(navigating || installing || restarting);
   const missing = $derived(plan.filter((p) => p.state !== "ok"));
   const canContinue = $derived(!installing && (missing.some((p) => p.state === "error") || !!setupError)
     && !missing.some((p) => p.id === "python" || p.id === "packages"));
   const canDeferModel = $derived(canContinue && missing.every((p) => p.id === "ollama" || p.id.startsWith("model:")));
-  const piperVoices = $derived([...new Set<string>([...(check.piper?.voices ?? []), ...plan
+  const installedVoices = $derived([...new Set<string>([...(check.piper?.voices ?? []), ...plan
     .filter((p) => p.state === "ok" && p.id.startsWith("piper:")).map((p) => p.id.slice(6))])]);
 
   const titles: Record<string, string> = {
@@ -57,8 +59,8 @@
     kws: "Распознавание имени персонажа",
     gigaam: "Точный слух GigaAM",
     vad: "Фильтр шума Silero",
-    "piper:ruslan": "Лёгкий голос",
-    "piper:irina": "Голос для Пиппы",
+    "piper:ruslan": piperLabels.ruslan,
+    "piper:irina": piperLabels.irina,
     ollama: "Движок нейросети Ollama",
   };
 
@@ -68,10 +70,13 @@
     offerUpdates = !!updates?.supported;
     automaticUpdates = updates?.automatic ?? false;
     if (get("llm.provider", "ollama") !== "ollama" || Object.keys(get("llm.connections", {}) ?? {}).length) modelMode = "later";
-    unlisten = await on<SetupEvent>("setup:event", onSetup);
+    const off = await on<SetupEvent>("setup:event", onSetup);
+    if (disposed) { off(); return; }
+    unlisten = off;
     city = get("location.city", "auto") === "auto" ? "" : get("location.city");
   });
   onDestroy(() => {
+    disposed = true;
     clearTimeout(unlockNavigation);
     unlisten?.();
   });
@@ -130,7 +135,7 @@
 
   async function waitConnected(timeout = 60000) {
     const end = Date.now() + timeout;
-    while (Date.now() < end) {
+    while (!disposed && Date.now() < end) {
       await refreshStatus();
       if (app.status) return true;
       if (!app.core?.running && app.core?.lastError) return false;
@@ -192,6 +197,7 @@
   }
 
   function showStep(target: number) {
+    if (disposed) return;
     step = target;
     if (target === 4) voiceVisited = true;
     stage.scrollTop = 0;
@@ -241,13 +247,19 @@
     // Ядро подхватывает все выбранные в мастере настройки.
     await api.coreRestart().catch(() => {});
     app.dirty = false;
+    app.setupWizard = false;
+    app.setupDeferred = false;
   }
 
-  async function chooseVoice(engine: string, voice?: string) {
+  function leave() {
+    app.setupDeferred = !app.user.onboarded;
+    app.setupWizard = false;
+  }
+
+  async function chooseFallback(voice: string) {
     if (navigationDisabled) return;
-    set("tts.engine", engine, false);
-    if (voice) set("tts.piper.voice", voice, false);
-    await restartCore();
+    set("tts.piper.voice", voice, false);
+    if (app.status?.voice === "piper") await restartCore();
   }
 
   const vram = $derived(Math.max(0, ...(hw?.gpus.filter((g) => !g.integrated).map((g) => g.vramGb) ?? [0])));
@@ -258,8 +270,11 @@
 {/snippet}
 
 <div class="wizard">
-  <TitleBar maximizable={false}>
+  <TitleBar maximizable={false} onclose={leave}>
     <span class="caps brand">{uiText("Настройка Shelter")}</span>
+    {#snippet right()}
+      <button class="btn ghost sm" onclick={leave}>{uiText("Выйти из мастера")}</button>
+    {/snippet}
   </TitleBar>
 
   <div class="steps">
@@ -425,15 +440,15 @@
             <VoiceClone />
           </div>
         {/if}
-        <div class="caps">{uiText("Лёгкие голоса Piper")}</div>
+        <div class="caps">{uiText("Запасные голоса Piper")}</div>
         <div class="voices">
-          {#each [["ruslan", "Руслан"], ["irina", "Ирина"], ["dmitri", "Дмитрий"], ["denis", "Денис"]] as [id, name]}
-            {#if piperVoices.includes(id)}
-              <button class="card voice" class:sel={get("tts.engine") !== "clone" && get("tts.piper.voice", "ruslan") === id} disabled={navigationDisabled} onclick={() => chooseVoice("piper", id)}><b>{uiText(name)}</b><span class="dim">{uiText("лёгкий голос, процессор")}</span></button>
+          {#each piperVoices as { value, label } (value)}
+            {#if installedVoices.includes(value)}
+              <button class="card voice" class:sel={get("tts.piper.voice", "ruslan") === value} disabled={navigationDisabled} onclick={() => chooseFallback(value)}><b>{uiText(label)}</b><span class="dim">{uiText("лёгкий голос, процессор")}</span></button>
             {/if}
           {/each}
         </div>
-        {#if !piperVoices.length}<p class="dim">{uiText("Лёгкие голоса пока не установлены. Их можно добавить позже в разделе «Компоненты».")}</p>{/if}
+        {#if !installedVoices.length}<p class="dim">{uiText("Лёгкие голоса пока не установлены. Их можно добавить позже в разделе «Компоненты».")}</p>{/if}
         {#if !app.status && !restarting}
           <div class="notice bad">
             <CircleAlert size={16} />
@@ -541,8 +556,13 @@
   .panel[hidden] { display: none; }
   .hw {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr));
     gap: 10px;
+  }
+  .hw > .card, .voices > .card {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .hw .card {
     display: flex;
@@ -649,7 +669,8 @@
   }
   .voices {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+    grid-auto-rows: 1fr;
     gap: 10px;
   }
   .voice {

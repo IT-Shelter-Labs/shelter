@@ -9,6 +9,8 @@ export function captionPosition(x: number, headY: number, width: number, height:
 export class CaptionLayout {
   private width = 320;
   private height = 0;
+  private left = NaN;
+  private top = NaN;
   private observer: ResizeObserver;
   private root: HTMLElement;
   constructor(root: HTMLElement) {
@@ -21,8 +23,11 @@ export class CaptionLayout {
   }
   place(x: number, headY: number) {
     const p=captionPosition(x,headY,this.width,this.height,innerWidth,innerHeight);
-    this.root.style.left=`${Math.round(p.left)}px`;
-    this.root.style.top=`${Math.round(p.top)}px`;
+    const left = Math.round(p.left), top = Math.round(p.top);
+    if (left === this.left && top === this.top) return;
+    this.left = left;
+    this.top = top;
+    this.root.style.translate = `${left}px ${top}px`;
   }
   dispose() { this.observer.disconnect(); }
 }

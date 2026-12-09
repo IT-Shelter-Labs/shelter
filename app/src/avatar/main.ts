@@ -8,8 +8,19 @@ import { listen } from "@tauri-apps/api/event";
 import { Travel, destination, type Rect, type Point } from "./desktop";
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip, VRMLookAtQuaternionProxy, type VRMAnimation } from "@pixiv/three-vrm-animation";
 import { RigMotion, type Gesture } from "./motion";
-import { Locomotion } from "./locomotion";
-import { SpringScale } from "./physics";
+import { Locomotion, tailoredIdle, turnYaw } from "./locomotion";
+import { AvatarPhysics, SpringScale } from "./physics";
+import { OpenAniPlayback } from "./openaniPlayback";
+import { openAniClip } from "./openani";
+import { avatarSurface } from "./surface";
+import { GarmentMotion } from "./garment";
+import { repairFacialSkinning } from "./rigCompatibility";
+import { Articulation } from "./articulation";
+import { AvatarAppearance, type AvatarLook } from "./appearance";
+import { BodyInteraction } from "./interaction";
+import { CarryPose } from "./carry";
+import { HairMotion } from "./hairMotion";
+import { BodyHitArea, useDenseMeshBudget } from "./renderBudget";
 import { validateGlb } from "./assets";
 import { Lips, vowels } from "./lips";
 import { Seating, seatPoint, type Surface } from "./seating";
@@ -29,33 +40,42 @@ const PREVIEW = params.has("preview");
 const TAURI = "__TAURI_INTERNALS__" in window && !PREVIEW;
 if (PREVIEW) document.body.style.background = "radial-gradient(ellipse at 50% 80%, #17313b, #080f17)";
 const canvas = document.getElementById("stage") as HTMLCanvasElement;
+const backdrop = document.getElementById("avatar-backdrop")!;
 const bubble = document.getElementById("say") as HTMLDivElement;
 const errorBox = document.getElementById("err") as HTMLDivElement;
 const captionBox = document.getElementById("captions")!;
 const captions = new CaptionLayout(captionBox);
 
-const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: "low-power" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
 renderer.setClearColor(0x000000, 0);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
 const camera = new THREE.OrthographicCamera(0, innerWidth, innerHeight, 0, 0.1, 5000);
+camera.position.z = 2000;
+const renderCamera = camera.clone();
 const actor = new THREE.Group();
 scene.add(actor);
 const gaze = new THREE.Object3D();
 const gazeTarget = new THREE.Vector3();
 const seatHip = new THREE.Vector3();
+const carryHip = new THREE.Vector3();
 scene.add(gaze);
 const travel = new Travel({ x: innerWidth / 2, y: innerHeight - 16 });
 let screens: Rect[] = [{ x: 0, y: 0, width: innerWidth, height: innerHeight }];
 let placed = false;
 let dragging = false;
+let pointerId: number | null = null;
+let pointerAction: "carry" | "head" | "arm" | "leg" | null = null;
+let pressedAt: { x: number; y: number; time: number } | null = null;
 let dragOffset: Point = { x: 0, y: 0 };
+let avatarPersonaId = "";
+let lastInteraction = -Infinity;
 let hover = false;
 let pointerPoint = {x:innerWidth/2,y:innerHeight/2};
 let pendingPlace: any = null;
 let moveId = "";
+let turning = false;
 let actorHeight = 350, actorWidth = 180;
 // Освещение под MToon (аниме-шейдер VRM): светотень и «цвет тени» рисует сам
 // материал, поэтому нужен один ключевой свет яркостью π (так считают физические
@@ -71,7 +91,7 @@ scene.add(sun);
 
 let vrm: VRM | null = null;
 let modelPath = "";
-let state: State = "listening";
+let state: State = "idle";
 let headY = 1.4;
 let modelHeight = 1.6;
 let waistY = 0.8;
@@ -84,6 +104,15 @@ let stateLayer: StateLayer | null = null;
 let stateSince = performance.now() / 1000;
 let locomotion: Locomotion | null = null;
 let springScale: SpringScale | null = null;
+let physicalMotion: AvatarPhysics | null = null;
+let garmentMotion: GarmentMotion | null = null;
+let articulation: Articulation | null = null;
+let appearance: AvatarAppearance | null = null;
+let interaction: BodyInteraction | null = null;
+let carry: CarryPose | null = null;
+let hairMotion: HairMotion | null = null;
+let bodyHitArea: BodyHitArea | null = null;
+let previousPosition: Point | null = null;
 let seating: Seating | null = null;
 let accessories: Accessories | null = null;
 let accessoryItems: Accessory[] = [];
@@ -108,14 +137,49 @@ function loadBundledMotions() {
   })().catch(error => { bundledMotions = null; throw error; });
 }
 let mixer: THREE.AnimationMixer | null = null;
+let generatedMotion: { playback: OpenAniPlayback; event: MotionRequest } | null = null;
+function clearGeneratedMotion() {
+  generatedMotion?.playback.dispose();
+  generatedMotion = null;
+}
+const openAniCache = new Map<string, Promise<VRMAnimation>>();
 let motionVersion = 0;
 let loadVersion = 0;
 let loading = false;
-let options = { scale: !TAURI && params.get("scale") ? Number(params.get("scale")) : 1, motion: 1, walk: params.get("walk") === "formal" ? "formal" : "natural", fps: 30, subtitles: true, reactions: true, gaze: false, lips: "auto", lip_delay: 0, desktop_framing: params.get("framing") ?? "full", idle_motion: true };
+let options = { scale: !TAURI && params.get("scale") ? Number(params.get("scale")) : 1, motion: 1, walk: params.get("walk") === "formal" ? "formal" : "natural", fps: 30, subtitles: true, reactions: true, gaze: false, lips: "auto", lip_delay: 0, desktop_framing: params.get("framing") ?? "full", idle_motion: TAURI || params.get("idle_motion") !== "0", physics: true, spring_gravity: 1, spring_stiffness: 1 };
 type MotionRequest = { preserve_seat?: boolean; animation: string; file?: string; loop?: boolean; bpm?: number; motion_id?: string };
+let look: AvatarLook | undefined;
+
+function applyLook(value?: AvatarLook) {
+  look = value;
+  appearance?.apply(look);
+  backdrop.dataset.scene = look?.scene ?? "transparent";
+  backdrop.hidden = !look?.scene || look.scene === "transparent";
+  fill.intensity = look?.light === "soft" ? .53 : look?.light === "contrast" ? .19 : LIGHT.fill;
+  sun.intensity = look?.light === "soft" ? 1.65 : look?.light === "contrast" ? 2.45 : LIGHT.key;
+}
 let pendingMotion: MotionRequest | null = null;
 let visible = true;
 let lastFrame = 0;
+let nextFrame = 0;
+let frameInterval = 0;
+let firstDraw = Infinity;
+let settleUntil = 0;
+let drawVersion = 0;
+let requestedFrame = 0;
+let renderTimer = 0;
+
+function scheduleFrame(delay = 0) {
+  if (!visible || document.hidden || !vrm || requestedFrame) return;
+  clearTimeout(renderTimer);
+  if (delay > 0) renderTimer = window.setTimeout(() => scheduleFrame(), delay);
+  else requestedFrame = requestAnimationFrame(tick);
+}
+
+function wake() {
+  settleUntil = performance.now() + 1200;
+  scheduleFrame();
+}
 
 // --------------------------------------------------------------- губы
 // Ядро присылает формы рта для воспроизводимого PCM и задержку устройства.
@@ -125,29 +189,62 @@ const controls = new Controls({
   seat: kind => { if(TAURI) void invoke('core_post',{path:'/api/avatar/motion',body:{animation:kind==='stand'?'stand':'sit-'+kind}}).catch(e=>controls.notice(String(e),false)); else void requestSeat(kind); },
   home: () => { stand(); place({position:"home"}); },
   settings: () => { if (TAURI) void invoke("avatar_settings"); },
-  menu: active => { if (TAURI) void invoke("avatar_menu_state", {active}); },
+  menu: active => {
+    if (TAURI) void invoke("avatar_menu_state", {active});
+    if (active) reportInteraction(true);
+  },
   dismiss: TAURI ? () => { void invoke("avatar_dismiss"); } : undefined,
 });
 if (PREVIEW) controls.badge.hidden = true;
 
+function reportInteraction(force = false) {
+  if (!TAURI || !visible || !avatarPersonaId) return;
+  const now = performance.now();
+  if (!force && now - lastInteraction < 2000) return;
+  lastInteraction = now;
+  void invoke("core_post", { path: "/api/avatar/interact", body: { persona_id: avatarPersonaId } }).catch(() => {});
+}
+
+function releasePointer() {
+  const captured = pointerId;
+  pointerId = null;
+  pointerAction = null;
+  pressedAt = null;
+  dragging = false;
+  interaction?.release();
+  if (captured !== null && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
+}
+
 let nativeClip = false;
 let pendingClip = false;
 let lastClip = "";
-function updateClip() {
-  if (!nativeClip || !visible || pendingClip) return;
+let lastClipCheck = -Infinity;
+function updateClip(timestamp?: number) {
+  if (!nativeClip || !visible || pendingClip || performance.now() < firstDraw + 32) return;
+  if (timestamp !== undefined) {
+    if (timestamp - lastClipCheck < 50) return;
+    lastClipCheck = timestamp;
+  }
   const rects: number[][] = [];
   if (vrm) {
-    const movingLimbs = mixer !== null || (rig?.gesture && rig.gesture !== "stop");
+    const movingLimbs = generatedMotion !== null || mixer !== null || (carry?.weight ?? 0) > 0 ||
+      interaction?.active || (rig?.gesture && rig.gesture !== "stop");
     const reach = Math.max(actorWidth * .6, actorHeight * (movingLimbs ? .78 : .36)) + 24;
     const top = innerHeight - actor.position.y - modelHeight * actor.scale.x;
     const bottom = cropY > .001 ? travel.point.y : innerHeight - actor.position.y + actorHeight * .2;
-    rects.push([travel.point.x - reach, top - actorHeight * .18 - 16, travel.point.x + reach, bottom + 16]);
+    rects.push([travel.point.x - reach, top - actorHeight * (movingLimbs ? .65 : .18) - 16,
+      travel.point.x + reach, bottom + 16]);
   }
-  for (const box of [captionBox, controls.root]) {
+  for (const box of [captionBox, controls.root, backdrop]) {
+    if (box.hidden) continue;
     const bounds = box.getBoundingClientRect();
     if (bounds.width && bounds.height) rects.push([bounds.left - 2, bounds.top - 2, bounds.right + 2, bounds.bottom + 2]);
   }
-  const rounded = rects.map(r => r.map((v, index) => index < 2 ? Math.floor(v) : Math.ceil(v)));
+  // Let the model move within a padded region without invalidating the native window on every step.
+  const rounded = rects.map((r, i) => r.map((v, index) => {
+    const grid = i === 0 && vrm ? 48 : 1;
+    return grid * (index < 2 ? Math.floor(v / grid) : Math.ceil(v / grid));
+  }));
   const signature = JSON.stringify(rounded);
   if (signature === lastClip) return;
   pendingClip = true;
@@ -170,8 +267,9 @@ async function requestSeat(kind: string) {
   candidates.sort((a,b) => Math.hypot(a.point!.x-travel.point.x,a.point!.y-travel.point.y)-Math.hypot(b.point!.x-travel.point.x,b.point!.y-travel.point.y));
   if (!candidates.length) { if(TAURI) void invoke('core_post',{path:'/api/avatar/seated',body:{seated:false}}); controls.notice('Нет свободного края с достаточным местом. Передвиньте или уменьшите окно.',false); return; }
   const {surface,point} = candidates[0];
-  ++motionVersion; mixer?.stopAllAction(); mixer=null; rig?.start('stop',now);
+  ++motionVersion; mixer?.stopAllAction(); mixer=null; clearGeneratedMotion(); rig?.start('stop',now);
   travel.drag(point!); seatTargetX=point!.x; seating.sit(surface,now);
+  wake();
 }
 
 setInterval(async () => {
@@ -185,7 +283,11 @@ setInterval(async () => {
     const surface=surfaces.find(r => r.id===old?.id);
     const point=surface ? seatPoint(surface,screens,actorHeight,seatTargetX+(surface.x-old!.x)) : null;
     if (!point) { stand(); place({position:'bottom-right'}); }
-    else { seating.surface=surface!; seatTargetX=point.x; travel.drag(point); }
+    else {
+      seating.surface = surface!;
+      seatTargetX = point.x;
+      if (point.x !== travel.point.x || point.y !== travel.point.y) { travel.drag(point); wake(); }
+    }
   } catch(e) { controls.notice(String(e),false); } finally { surfacePolling=false; }
 }, 350);
 
@@ -193,14 +295,13 @@ setInterval(async () => {
 
 function resize() {
   const w = window.innerWidth, h = window.innerHeight;
-  // Окно — на весь рабочий стол (все мониторы), а персонаж маленький: на огромном
-  // холсте повышенная плотность пикселей только нагружает видеокарту в играх.
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, w * h > 4e6 ? 1 : 2));
-  renderer.setSize(w, h, false);
   camera.left = 0; camera.right = w; camera.top = h; camera.bottom = 0;
   camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  wake();
 }
 window.addEventListener("resize", resize);
+document.addEventListener("visibilitychange", wake);
 resize();
 
 function frame(dt = 1) {
@@ -215,10 +316,12 @@ function frame(dt = 1) {
   const factor = dt >= 1 ? targetScale : actor.scale.x + (targetScale - actor.scale.x) * (1 - Math.exp(-Math.max(0, dt) * 9));
   actorHeight = visibleHeight * factor; actorWidth = modelWidth * factor;
   actor.scale.setScalar(factor);
-  springScale?.apply(factor);
+  springScale?.apply(factor, options.spring_gravity, options.spring_stiffness);
   actor.position.set(travel.point.x, innerHeight - travel.point.y - cropY * factor, 0);
-  camera.position.set(0, 0, 2000);
-  camera.lookAt(0, 0, 0);
+  if (!backdrop.hidden) {
+    const width = Math.max(actorWidth, actorHeight * .65) + 32;
+    backdrop.style.cssText = `left:${travel.point.x - width / 2}px;top:${travel.point.y - actorHeight - 22}px;width:${width}px;height:${actorHeight + 36}px`;
+  }
   const yaw = locomotion?.yaw ?? 0;
   const eyeHeight = Math.max(actorHeight * .4, Math.min(actorHeight, (headY - cropY) * factor));
   gazeTarget.set(travel.point.x + Math.sin(yaw) * 1000, innerHeight - travel.point.y + eyeHeight, Math.cos(yaw) * 1000);
@@ -248,15 +351,18 @@ function place(event: any) {
   const rect = event.rect ?? screens.find(r => travel.point.x >= r.x && travel.point.x <= r.x + r.width && travel.point.y >= r.y && travel.point.y <= r.y + r.height) ?? screens[0];
   stand();
   mixer?.stopAllAction(); mixer = null;
+  clearGeneratedMotion();
   ++motionVersion;
   rig?.start("stop", performance.now() / 1000);
   locomotion?.begin();
+  turning = false;
   moveId = event.motion_id ?? "";
   // The measured stride scales with the character, including short/small rigs.
   const scale = actor.scale.x;
   travel.start(destination(rect, event.position ?? "center", actorWidth, actorHeight), performance.now() / 1000,
     locomotion ? locomotion.stride * scale / (4 / 3) : 180);
   placed = true;
+  wake();
 }
 
 /** Только для разработки (?portrait=<адрес>): портрет персонажа по пояс для
@@ -275,6 +381,7 @@ async function renderPortrait(saveUrl: string) {
   cam.position.set(0, centerY + span * 0.05, span * 2.35);   // 24° по вертикали: span в кадре
   cam.lookAt(0, centerY, 0);
   renderer.setScissorTest(false);
+  canvas.style.cssText = "";
   renderer.setPixelRatio(1);
   renderer.setSize(innerWidth, innerHeight, false);
   renderer.render(scene, cam);
@@ -285,6 +392,7 @@ async function renderPortrait(saveUrl: string) {
 
 async function load(path: string) {
   if (!path || path === modelPath) return;
+  releasePointer();
   modelPath = path;
   const version = ++loadVersion;
   loading = true;
@@ -303,31 +411,50 @@ async function load(path: string) {
     if (version !== loadVersion) { VRMUtils.deepDispose(next.scene); return; }
     VRMUtils.removeUnnecessaryVertices(gltf.scene);
     VRMUtils.combineSkeletons(gltf.scene);
+    const dense = useDenseMeshBudget(next);
+    repairFacialSkinning(next);
     VRMUtils.rotateVRM0(next);                    // старые VRM 0.x смотрят в другую сторону
     // Чёткие текстуры под углом (ткань, волосы): анизотропная фильтрация.
-    const anisotropy = renderer.capabilities.getMaxAnisotropy();
+    const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     next.scene.traverse((o: any) => {
       o.frustumCulled = false;
       for (const material of [o.material].flat().filter(Boolean)) {
         for (const key of ["map", "shadeMultiplyTexture", "normalMap"]) {
-          if (material[key]?.isTexture) { material[key].anisotropy = anisotropy; material[key].needsUpdate = true; }
+          if (material[key]?.isTexture && material[key].anisotropy !== anisotropy) {
+            material[key].anisotropy = anisotropy; material[key].needsUpdate = true;
+          }
         }
       }
     });
     const motions = await loadBundledMotions();
     if (version !== loadVersion) { VRMUtils.deepDispose(next.scene); return; }
-    mixer?.stopAllAction(); mixer = null;
+    mixer?.stopAllAction(); mixer = null; clearGeneratedMotion();
     accessories?.clear(); accessories=null; seating?.dispose(); seating=null;
     locomotion?.dispose(); locomotion = null;
     if (vrm) { actor.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
     vrm = next;
+    articulation = new Articulation(vrm);
+    const forward = vrm.meta.metaVersion === "0" ? -1 : 1;
+    interaction = new BodyInteraction(vrm.humanoid, forward);
+    carry = new CarryPose(vrm.humanoid, forward);
+    bodyHitArea = dense ? new BodyHitArea(vrm) : null;
+    appearance = new AvatarAppearance(vrm);
+    applyLook(look);
+    physicalMotion = new AvatarPhysics(vrm.humanoid);
+    previousPosition = null;
     springScale = new SpringScale(vrm.springBoneManager?.joints ?? []);
     actor.position.set(0, 0, 0);
     actor.scale.setScalar(1);
     actor.rotation.set(0, 0, 0);
     actor.add(vrm.scene);
-    rig = new RigMotion(vrm.humanoid, { wave: motions[4].duration, nod: motions[5].duration, bow: motions[6].duration });
-    stateLayer = new StateLayer(vrm.humanoid);
+    actor.updateMatrixWorld(true);
+    hairMotion = new HairMotion(vrm);
+    garmentMotion = new GarmentMotion(vrm);
+    const fittedClothes = garmentMotion.supported || vrm.meta.metaVersion === "0" && vrm.meta.title === "Mita";
+    const tailoredStance = tailoredIdle(vrm);
+    rig = new RigMotion(vrm.humanoid, { wave: motions[4].duration, nod: motions[5].duration, bow: motions[6].duration },
+      tailoredStance);
+    stateLayer = new StateLayer(vrm.humanoid, tailoredStance);
     rig.apply(0);
     if (vrm.lookAt) {
       const proxy = new VRMLookAtQuaternionProxy(vrm.lookAt);
@@ -346,11 +473,10 @@ async function load(path: string) {
     const pivot = vrm.humanoid.getNormalizedBoneNode("hips")!.getWorldPosition(new THREE.Vector3());
     waistY = Math.max(modelHeight * .25, Math.min(modelHeight * .76, pivot.y - bounds.min.y));
     vrm.scene.position.add(new THREE.Vector3(-pivot.x, -bounds.min.y, -pivot.z));
-    locomotion = new Locomotion(vrm, motions.slice(0,7));
+    locomotion = new Locomotion(vrm, motions.slice(0,7), { fittedClothes, tailoredStance });
     seating = new Seating(vrm, motions.slice(7));
     accessories = new Accessories(vrm, async path => TAURI ? invoke<ArrayBuffer>('avatar_accessory',{path}) : previewAccessoryBytes[path] ?? (await fetch(path)).arrayBuffer());
-    void accessories.set(accessoryItems).catch(e => controls.notice(String(e),false));
-    if (vrm.lookAt) vrm.lookAt.target = gaze;
+    void accessories.set(accessoryItems).then(wake).catch(e => controls.notice(String(e),false));
     frame();
     if (!placed) { travel.drag(destination(screens[0], PREVIEW || params.has("center") ? "bottom" : "bottom-right", actorWidth, actorHeight)); placed = true; frame(); }
     // Разработка: ?feet=<y> — ступни ниже окна, в кадре крупно голова и корпус (осмотр мимики и позы).
@@ -364,7 +490,8 @@ async function load(path: string) {
     if (TAURI) void invoke('avatar_report',{state:'ready'});
     if (!TAURI && params.get("portrait")) void renderPortrait(params.get("portrait")!);
     if (PREVIEW) parent.postMessage({kind:'preview-compat',text:
-      `Кости пальцев: ${vrm.humanoid.getNormalizedBoneNode('rightIndexProximal')?'есть':'нет'}. Формы рта: ${vowels.filter(v=>vrm?.expressionManager?.getExpression(v)).length}/5.`},location.origin);
+      `Кости пальцев: ${vrm.humanoid.getNormalizedBoneNode('rightIndexProximal')?'есть':'нет'}. Артикуляция: ${articulation.supported ? (articulation.forms > 1 ? `${articulation.forms}/5 форм рта` : 'приближённая') : 'модель без форм рта'}.`},location.origin);
+    if (PREVIEW) parent.postMessage({kind:"preview-appearance", controls:appearance.controls},location.origin);
     if (!TAURI) {
       const previewGesture = params.get("motion");
       if (previewGesture && ["wave", "nod", "bow", "dance"].includes(previewGesture)) {
@@ -377,6 +504,7 @@ async function load(path: string) {
       }
     }
     if (pendingMotion) { const request = pendingMotion; pendingMotion = null; void playMotion(request); }
+    wake();
   } catch (error) {
     if (version !== loadVersion) return;
     modelPath = "";
@@ -395,14 +523,27 @@ function finishMotion(event: MotionRequest) {
 async function playMotion(event: MotionRequest) {
   if (!vrm || !rig || loading || modelPath === "") { pendingMotion = event; return; }
   const version = ++motionVersion;
-  mixer?.stopAllAction(); mixer = null;
+  wake();
+  mixer?.stopAllAction(); mixer = null; clearGeneratedMotion();
   rig.start("stop", performance.now() / 1000);
   errorBox.textContent = "";
-  if (!event.file) {
+  const builtIn = !event.file ? openAniClip(event.animation) : undefined;
+  if (!event.file && !builtIn) {
+    const facing = turnYaw(event.animation);
+    if (facing !== undefined && locomotion) {
+      stand();
+      if (travel.moving) { travel.drag(travel.point); saveAnchor(); }
+      locomotion.facing = facing;
+      moveId = event.motion_id ?? "";
+      turning = true;
+      return;
+    }
     const gesture = event.animation as Gesture;
     if (gesture === "stop") {
       if(!event.preserve_seat) stand();
       travel.drag(travel.point); saveAnchor();
+      if (turning && locomotion) locomotion.facing = locomotion.yaw;
+      turning = false;
       if (moveId) { finishMotion({ animation: "stop", motion_id: moveId }); moveId = ""; }
     }
     if (gesture === "dance") stand();
@@ -413,16 +554,34 @@ async function playMotion(event: MotionRequest) {
   if(event.animation!=="wave" && event.animation!=="nod") stand();
   const target = vrm;
   try {
-    const bytes = TAURI ? await invoke<ArrayBuffer>("avatar_animation", { path: event.file }) :
-      await (await fetch(event.file)).arrayBuffer();
-    validateGlb(bytes, "VRMC_vrm_animation");
-    const loader = new GLTFLoader();
-    loader.register(parser => new VRMAnimationLoaderPlugin(parser));
-    const gltf = await loader.parseAsync(bytes, "");
+    const parse = async (bytes: ArrayBuffer) => {
+      validateGlb(bytes, "VRMC_vrm_animation");
+      const loader = new GLTFLoader();
+      loader.register(parser => new VRMAnimationLoaderPlugin(parser));
+      const gltf = await loader.parseAsync(bytes, "");
+      const animation: VRMAnimation | undefined = gltf.userData.vrmAnimations?.[0];
+      if (!animation || !Number.isFinite(animation.duration) || animation.duration <= 0 || animation.duration > 600)
+        throw new Error("Анимация пуста или длиннее 10 минут.");
+      return animation;
+    };
+    let animation;
+    if (builtIn) {
+      if (!openAniCache.has(builtIn)) openAniCache.set(builtIn,
+        fetch(new URL(`./animations/openani-${builtIn}.vrma`, location.href)).then(response => {
+          if (!response.ok) throw new Error("Не удалось загрузить движение OpenANI-1");
+          return response.arrayBuffer();
+        }).then(parse).catch(error => { openAniCache.delete(builtIn); throw error; }));
+      animation = await openAniCache.get(builtIn)!;
+    } else {
+      animation = await parse(TAURI ? await invoke<ArrayBuffer>("avatar_animation", { path: event.file }) :
+        await (await fetch(event.file!)).arrayBuffer());
+    }
     if (version !== motionVersion || target !== vrm) return;
-    const animation: VRMAnimation | undefined = gltf.userData.vrmAnimations?.[0];
-    if (!animation || !Number.isFinite(animation.duration) || animation.duration <= 0 || animation.duration > 600)
-      throw new Error("Анимация пуста или длиннее 10 минут.");
+    wake();
+    if (builtIn) {
+      generatedMotion = { playback: new OpenAniPlayback(animation, target, builtIn), event };
+      return;
+    }
     mixer = new THREE.AnimationMixer(target.scene);
     const action = mixer.clipAction(createVRMAnimationClip(animation, target));
     action.setLoop(event.loop ? THREE.LoopRepeat : THREE.LoopOnce, event.loop ? Infinity : 1);
@@ -455,20 +614,59 @@ function setExpression(target: Record<string, number>, dt: number) {
   }
 }
 
+let surface: ReturnType<typeof avatarSurface> | undefined;
+function drawAvatar() {
+  const margin = cropY > .001 ? 0 : actorHeight * (seating && seating.weight > .01 ? .9 : .25);
+  const region = avatarSurface(travel.point.x, travel.point.y, actorWidth, actorHeight, margin, devicePixelRatio);
+  if (!surface || region.width !== surface.width || region.height !== surface.height || region.ratio !== surface.ratio) {
+    renderer.setDrawingBufferSize(region.width, region.height, region.ratio);
+    canvas.style.width = `${region.width}px`;
+    canvas.style.height = `${region.height}px`;
+  }
+  if (!surface || region.left !== surface.left || region.top !== surface.top) {
+    canvas.style.translate = `${region.left}px ${region.top}px`;
+  }
+  surface = region;
+  const top = innerHeight - region.top;
+  if (renderCamera.left !== region.left || renderCamera.right !== region.left + region.width ||
+      renderCamera.top !== top || renderCamera.bottom !== top - region.height) {
+    renderCamera.left = region.left;
+    renderCamera.right = region.left + region.width;
+    renderCamera.top = top;
+    renderCamera.bottom = top - region.height;
+    renderCamera.updateProjectionMatrix();
+  }
+  renderer.render(scene, renderCamera);
+  if (!Number.isFinite(firstDraw)) firstDraw = performance.now();
+  drawVersion++;
+}
+
 function tick(timestamp: number) {
-  requestAnimationFrame(tick);
-  if (!visible || document.hidden || timestamp - lastFrame < 1000 / options.fps - 1) return;
+  requestedFrame = 0;
+  if (!visible || document.hidden || !vrm) return;
+  const waiting = state === "idle" || state === "show" || state === "hide";
+  const active = state === "speaking" || options.lips !== "off" && lips.hasPlayback(timestamp / 1000) ||
+    Boolean(mixer || generatedMotion || physicalMotion?.active || interaction?.active ||
+    travel.moving || turning || moveId || dragging || (carry?.weight ?? 0) > 0 || rig && rig.gesture !== "stop");
+  if (active) settleUntil = timestamp + 1000;
+  const animatedIdle = options.idle_motion && options.motion > 0;
+  const fps = active || blinkPhase >= 0 ? options.fps : Math.min(options.fps, 30);
+  const interval = 1000 / fps;
+  if (frameInterval !== interval || timestamp - lastFrame > 500) nextFrame = timestamp;
+  frameInterval = interval;
+  if (timestamp + 1.5 < nextFrame) { scheduleFrame(); return; }
+  nextFrame = Math.max(nextFrame + interval, timestamp + interval / 2);
   const resumed = timestamp - lastFrame > 500;
   const motionDelta = Math.min((timestamp - lastFrame) / 1000, 1);
   const dt = Math.min(motionDelta, 0.1);
   lastFrame = timestamp;
   const t = timestamp / 1000;
   const now = performance.now() / 1000;
-  if (!vrm) { updateClip(); renderer.render(scene, camera); return; }
-  const em = vrm.expressionManager;
+  const em = articulation?.manager ?? vrm.expressionManager;
 
   // Моргание: раз в 2–5 с, 0.15 с.
-  if (blinkPhase < 0 && t > nextBlink) blinkPhase = 0;
+  const canBlink = (active || animatedIdle) && !!em?.getExpression("blink")?.binds.length;
+  if (canBlink && blinkPhase < 0 && t > nextBlink) blinkPhase = 0;
   if (blinkPhase >= 0) {
     blinkPhase += dt / 0.15;
     em?.setValue("blink", Math.sin(Math.min(1, blinkPhase) * Math.PI));
@@ -476,19 +674,43 @@ function tick(timestamp: number) {
   }
 
   frame(dt);
-  const waiting = state === "idle" || state === "show" || state === "hide";
-  const naturalMotion = waiting && !options.idle_motion ? 0 : options.motion;
+  if (!options.physics || options.motion <= 0 || (seating?.weight ?? 0) > .001) physicalMotion?.reset();
+  else {
+    physicalMotion?.restoreHead();
+    if (previousPosition && !resumed) {
+      const height = Math.max(1, modelHeight * actor.scale.x);
+      physicalMotion?.displace((travel.point.x - previousPosition.x) / height, (previousPosition.y - travel.point.y) / height);
+    }
+  }
+  previousPosition = travel.point;
+  const naturalMotion = waiting && !animatedIdle ? 0 : options.motion;
+  const carrying = dragging && options.physics && options.motion > 0;
+  carry?.blend(carrying, dt);
+  if (vrm.lookAt) {
+    const tracking = options.gaze || options.reactions && (!waiting || animatedIdle);
+    if (tracking) vrm.lookAt.target = gaze;
+    else if (vrm.lookAt.target) {
+      vrm.lookAt.target = null;
+      vrm.lookAt.yaw = 0;
+      vrm.lookAt.pitch = 0;
+    }
+  }
   rig?.apply(now, naturalMotion, state === "confirm" || state === "error" ? "listening" : state, dt);
   const weights = options.lips === "off" ? [0,0,0,0,0] : lips.sample(now);
   locomotion?.update(motionDelta, now, travel.moving, travel.speed, travel.travelled, travel.direction, actor.scale.x,
-    rig?.gesture ?? "stop", mixer !== null, (now - (rig?.beatOrigin ?? 0)) * (rig?.bpm ?? 120) / 120,
-    options.walk, now - (rig?.started ?? now), !waiting || options.idle_motion);
+    rig?.gesture ?? "stop", mixer !== null || generatedMotion !== null, (now - (rig?.beatOrigin ?? 0)) * (rig?.bpm ?? 120) / 120,
+    options.walk, now - (rig?.started ?? now), !waiting || animatedIdle, naturalMotion);
   actor.rotation.y = locomotion?.yaw ?? 0;
-  if (moveId && !travel.moving && locomotion?.readyToRest && Math.abs(Math.sin(locomotion.yaw)) < 0.02) {
+  if ((turning || moveId) && !travel.moving && locomotion?.readyToRest && locomotion.facingSettled) {
+    turning = false;
     finishMotion({ animation: "stop", motion_id: moveId }); moveId = "";
   }
   mixer?.update(dt);
-  seating?.update(now,dt,mixer ? 'custom' : rig?.gesture ?? 'stop');
+  if (generatedMotion && !generatedMotion.playback.update(dt)) {
+    finishMotion(generatedMotion.event);
+    clearGeneratedMotion();
+  }
+  seating?.update(now,dt,mixer || generatedMotion ? 'custom' : rig?.gesture ?? 'stop');
   if (seating && seating.weight > .001) {
     actor.updateMatrixWorld(true);
     const hip=vrm.humanoid.getNormalizedBoneNode('hips');
@@ -499,52 +721,77 @@ function tick(timestamp: number) {
   }
   // Слой состояния — после анимаций: жест, танец и шаг важнее, поза уступает им и возвращается сама.
   if (stateLayer) {
-    if (state === "error" && now - stateSince > ERROR_HOLD && !(!TAURI && params.get("state"))) { state = "idle"; stateSince = now; }
+    if (state === "error" && now - stateSince > ERROR_HOLD && !(!TAURI && params.get("state"))) {
+      state = "idle";
+      stateSince = now;
+      settleUntil = timestamp + 1000;
+    }
     const mood: Mood = state === "idle" || state === "show" ? (now - stateSince > REST_AFTER ? "rest" : "idle")
       : state === "hide" ? "idle" : state;
+    if (stateLayer.mood !== mood) settleUntil = Math.max(settleUntil, timestamp + 1000);
     stateLayer.set(mood, now);
     if (!TAURI && params.get("state")) stateLayer.snap();
-    const busy = (rig?.gesture && rig.gesture !== "stop") || mixer !== null || (locomotion?.walkingWeight ?? 0) > 0.1 ? 1 : 0;
+    const busy = (rig?.gesture && rig.gesture !== "stop") || mixer !== null || generatedMotion !== null || (locomotion?.walkingWeight ?? 0) > 0.1 ? 1 : 0;
     const speech = Math.min(1, weights.reduce((a, b) => a + b, 0) * 1.6);
     stateLayer.apply(now, dt, speech, busy, options.reactions ? naturalMotion : 0);
   }
+  if (!travel.moving && !mixer && !generatedMotion && rig?.gesture === "stop" && (seating?.weight ?? 0) < .01) {
+    const chest = vrm.humanoid.getNormalizedBoneNode("chest");
+    const head = vrm.humanoid.getNormalizedBoneNode("head");
+    if (look?.pose === "attentive") { chest?.rotateX(.045); head?.rotateZ(.075); }
+    if (look?.pose === "relaxed") { chest?.rotateZ(-.07); head?.rotateZ(.033); }
+  }
+  interaction?.apply(dt);
   controls.update(travel.point.x, travel.point.y-actorHeight-40,now,!PREVIEW && visible && options.reactions);
 
   // Эмоции по состоянию — из того же слоя, чтобы лицо, поза и взгляд совпадали.
   const face = options.reactions ? stateLayer?.face() ?? { relaxed: 0.25 } : {};
-  setExpression(options.reactions && controls.mood ? {[controls.mood]: .45} : face, dt);
+  const petting = interaction?.petting ?? 0;
+  setExpression(options.reactions && controls.mood ? {[controls.mood]: .45} :
+    options.reactions && petting > .005 ? { ...face, relaxed: .55 * petting, happy: .18 * petting } : face, dt);
 
-  const fallback = em?.getExpression('aa') ? 'aa' : vowels.find(v=>em?.getExpression(v));
-  for (let i=0;i<vowels.length;i++) {
-    const v=vowels[i], current=em?.getValue(v) ?? 0;
-    const supported=em?.getExpression(v);
-    const want=supported ? Math.min(1, weights[i]+(v===fallback ? weights.reduce((sum,w,n)=>sum+(!em?.getExpression(vowels[n])?w:0),0) : 0)) : 0;
-    em?.setValue(v,current+(want-current)*(1-Math.exp(-dt*30)));
-  }
+  articulation?.apply(weights, dt);
 
   if (!TAURI) {
     canvas.dataset.mouth = JSON.stringify(vowels.map(v=>em?.getValue(v)??0));
+    canvas.dataset.lipActivity = String(articulation?.amount ?? 0);
     canvas.dataset.seated=String(seating?.seated??false);
   }
+  physicalMotion?.update(dt);
+  const pitch = physicalMotion?.pitch ?? 0, roll = physicalMotion?.roll ?? 0;
+  const carryWeight = carry?.weight ?? 0;
+  actor.rotation.set(pitch, actor.rotation.y * (1 - carryWeight) + 1.03 * carryWeight, roll, "YXZ");
+  if (carryWeight > 0) {
+    carry?.apply(roll, pitch);
+    const grip = carry?.grip(modelHeight, carryHip);
+    if (grip) {
+      actor.position.x += (travel.point.x - grip.x) * carryWeight;
+      actor.position.y += (actor.position.y + (waistY - modelHeight * .068) * actor.scale.y - grip.y) * carryWeight;
+    }
+  }
+  if (!TAURI && params.has("demo")) canvas.dataset.carry = String(carryWeight);
   if (resumed) { actor.updateMatrixWorld(true); vrm.springBoneManager?.reset(); }
   vrm.update(dt);
+  hairMotion?.update(dt, actor, options.spring_gravity, options.spring_stiffness, options.physics, resumed);
+  articulation?.sync();
+  garmentMotion?.update(dt, actor.scale.x, options.spring_gravity, options.spring_stiffness, options.physics, resumed, carryWeight);
   if (!TAURI && params.has("inspect")) {
-    canvas.dataset.gait = JSON.stringify(Object.fromEntries(["hips", "leftFoot", "rightFoot", "leftToes", "rightToes", "leftLowerLeg", "rightLowerLeg", "leftUpperArm", "rightUpperArm"].map(name => {
+    canvas.dataset.gait = JSON.stringify(Object.fromEntries(["hips", "leftFoot", "rightFoot", "leftToes", "rightToes", "leftLowerLeg", "rightLowerLeg", "leftUpperArm", "rightUpperArm", "leftHand", "rightHand"].map(name => {
       const bone = vrm!.humanoid.getNormalizedBoneNode(name as any);
       return [name, bone ? { position: bone.getWorldPosition(new THREE.Vector3()).toArray(), rotation: bone.quaternion.toArray() } : null];
     })));
   }
-  // Рисуем только область вокруг персонажа (с запасом на поклон, танец и шаг),
-  // а не весь рабочий стол: остальное и так прозрачное.
-  const reach = Math.max(actorWidth, actorHeight) * 1.2;
-  const feet = innerHeight - travel.point.y;
-  renderer.setScissorTest(true);
-  const margin = cropY > .001 ? 0 : actorHeight * (seating && seating.weight > .01 ? .9 : .25);
-  renderer.setScissor(travel.point.x - reach, feet - margin, reach * 2, actorHeight * 2);
-  renderer.render(scene, camera);
-  updateClip();
+  drawAvatar();
+  updateClip(timestamp);
+  if (active || animatedIdle || blinkPhase >= 0 || timestamp < settleUntil) {
+    scheduleFrame();
+  } else {
+    const stateDeadline = state === "error" && !(!TAURI && params.get("state")) ? stateSince + ERROR_HOLD :
+      waiting && now < stateSince + REST_AFTER && options.reactions ? stateSince + REST_AFTER : Infinity;
+    const next = Math.min(canBlink ? nextBlink : Infinity, stateDeadline);
+    if (Number.isFinite(next)) scheduleFrame(Math.max(100, (next - now) * 1000));
+  }
 }
-requestAnimationFrame(tick);
 
 // --------------------------------------------------------------- события ядра
 
@@ -562,18 +809,25 @@ function onEvent(e: any) {
   if (e.kind === "mouth") lips.push({...e,delay:(Number(e.delay)||0)+(options.lip_delay||0)},performance.now()/1000);
   else if (e.kind === "avatar") {
     visible = e.state !== "hide";
+    if (typeof e.id === "string" && e.id !== avatarPersonaId) {
+      releasePointer();
+      avatarPersonaId = e.id;
+      lastInteraction = -Infinity;
+    }
     if (!visible) { lips.clear(); bubble.classList.remove("on"); }
     if (e.options) {
-      options = { ...options, desktop_framing: "full", idle_motion: true, ...e.options };
+      options = { ...options, desktop_framing: "full", idle_motion: true, physics: true, spring_gravity: 1, spring_stiffness: 1, ...e.options };
       options.fps = [20, 24, 30, 60].includes(options.fps) ? options.fps : 30;
       options.scale = Number.isFinite(options.scale) ? Math.max(0.2, Math.min(4, options.scale)) : 1;
       options.motion = Number.isFinite(options.motion) ? Math.max(0, Math.min(1.5, options.motion)) : 1;
+      applyLook(e.options.look);
       if (!options.subtitles) bubble.classList.remove("on");
     }
     if (["idle","listening","thinking","hide"].includes(e.state)) lips.clear();
-    if (!visible) { controls.close(); controls.badge.hidden=true; }
+    if (!visible) { controls.close(); controls.badge.hidden=true; releasePointer(); backdrop.hidden = true; }
+    else if (look?.scene && look.scene !== "transparent") backdrop.hidden = false;
     if (e.state && e.state !== "show" && e.state !== "hide" && e.state !== state) { state = e.state; stateSince = performance.now() / 1000; }
-    if (Array.isArray(e.options?.accessories)) { accessoryItems=e.options.accessories; void accessories?.set(accessoryItems).catch(err=>controls.notice(String(err),false)); }
+    if (Array.isArray(e.options?.accessories)) { accessoryItems=e.options.accessories; void accessories?.set(accessoryItems).then(wake).catch(err=>controls.notice(String(err),false)); }
     if (e.model) load(e.model);
   } else if (e.kind === "reply" && e.text) showText(e.text);
   else if (e.kind === "avatar_seat") void requestSeat(e.surface).catch(err=>controls.notice(String(err),false));
@@ -585,6 +839,71 @@ function onEvent(e: any) {
     if (e.motion_id) finishMotion({ animation: "stop", motion_id: e.motion_id });
   }
   else if (e.kind === "persona" && e.persona?.avatar?.model) load(e.persona.avatar.model);
+  if (["mouth", "avatar", "reply", "avatar_beat", "avatar_notice", "tool_start", "tool_result", "run", "error", "timers"].includes(e.kind)) wake();
+}
+
+if (TAURI || PREVIEW || params.has("demo")) {
+  const previewRay = new THREE.Raycaster();
+  const previewCoordinates = new THREE.Vector2();
+  const previewHit = (event: PointerEvent) => {
+    if (bodyHitArea) return bodyHitArea.hit(event.clientX, innerHeight - event.clientY, modelHeight * actor.scale.x);
+    previewRay.setFromCamera(previewCoordinates.set(event.clientX / innerWidth * 2 - 1,
+      1 - event.clientY / innerHeight * 2), camera);
+    return !!vrm && previewRay.intersectObject(vrm.scene, true).some(hit => hit.object.visible);
+  };
+  canvas.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || !visible || !vrm || pointerId !== null || (TAURI ? !hover : !previewHit(event))) return;
+    const height = modelHeight * actor.scale.y;
+    const y = innerHeight - event.clientY;
+    const grip = carry?.grip(modelHeight, carryHip);
+    const gripY = grip && Math.max(grip.y, innerHeight - travel.point.y + (cropY > .001 ? actorHeight * .10 : 0));
+    const central = grip && gripY !== undefined &&
+      Math.abs(event.clientX - grip.x) < Math.max(9, height * .084) && Math.abs(y - gripY) < Math.max(8, height * .053);
+    pointerAction = central ? "carry" : options.physics && options.motion > 0
+      ? interaction?.grab(event.clientX, y, height, actor.rotation.y) ?? null : null;
+    if (!pointerAction) return;
+    pointerId = event.pointerId;
+    canvas.setPointerCapture(event.pointerId);
+    pressedAt = { x: event.clientX, y: event.clientY, time: event.timeStamp };
+    dragOffset = { x: travel.point.x - event.clientX, y: travel.point.y - event.clientY };
+    reportInteraction(true);
+    wake();
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (event.pointerId !== pointerId) return;
+    if (pressedAt && Math.hypot(event.clientX - pressedAt.x, event.clientY - pressedAt.y) > 5) {
+      pressedAt = null;
+      if (pointerAction === "carry") {
+        stand();
+        dragging = true;
+        if (options.physics && options.motion > 0) {
+          dragOffset = { x: 0, y: Math.max((waistY - modelHeight * .068 - cropY) * actor.scale.y, actorHeight * .10) };
+        }
+      }
+    }
+    if (dragging) {
+      travel.drag({ x: Math.max(24, Math.min(innerWidth - 24, event.clientX + dragOffset.x)),
+        y: Math.max(48, Math.min(innerHeight - 8, event.clientY + dragOffset.y)) });
+    } else if (pointerAction !== "carry") interaction?.move(event.clientX, innerHeight - event.clientY);
+    reportInteraction();
+    wake();
+  });
+  const release = (event: PointerEvent) => {
+    if (event.pointerId !== pointerId) return;
+    if (pointerAction === "head" && event.type === "pointerup" && pressedAt && event.timeStamp - pressedAt.time <= 250 &&
+      Math.hypot(event.clientX - pressedAt.x, event.clientY - pressedAt.y) <= 5 && options.physics && options.motion > 0) {
+      physicalMotion?.tapHead(event.clientX / innerWidth, event.clientY / innerHeight, camera,
+        innerWidth, innerHeight, modelHeight * actor.scale.x);
+    }
+    if (dragging) saveAnchor();
+    releasePointer();
+    reportInteraction(true);
+    wake();
+  };
+  if (TAURI) canvas.addEventListener("contextmenu", event => { event.preventDefault(); if (hover) controls.show(event.clientX,event.clientY); });
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("lostpointercapture", release);
 }
 
 if (TAURI) {
@@ -607,6 +926,12 @@ if (TAURI) {
   })().catch(error => { errorBox.textContent = String(error); });
   // WebView may throttle animation frames while the initial native region is empty.
   setInterval(updateClip, 250);
+  setInterval(() => { if (pointerId !== null || controls.open) reportInteraction(); }, 1000);
+  setInterval(() => {
+    if (!visible || document.hidden) return;
+    controls.update(travel.point.x, travel.point.y-actorHeight-40, performance.now()/1000, options.reactions);
+    captions.place(travel.point.x, travel.point.y-actorHeight);
+  }, 1000);
   // Отключили монитор или поменяли разрешение — персонаж не остаётся за пределами экрана.
   setInterval(async () => {
     if (!visible || dragging) return;
@@ -615,67 +940,68 @@ if (TAURI) {
       if (!layout.screens.length || JSON.stringify(layout.screens) === JSON.stringify(screens)) return;
       screens = layout.screens;
       const inside = screens.some(r => travel.point.x >= r.x && travel.point.x <= r.x + r.width && travel.point.y >= r.y && travel.point.y <= r.y + r.height);
-      if (!inside) { stand(); travel.drag(destination(screens[0], "bottom-right", actorWidth, actorHeight)); saveAnchor(); }
+      if (!inside) { stand(); travel.drag(destination(screens[0], "bottom-right", actorWidth, actorHeight)); saveAnchor(); wake(); }
     } catch { /* окно ещё не готово */ }
   }, 4000);
   const ray = new THREE.Raycaster();
+  const rayPoint = new THREE.Vector2();
+  let rayFrame = -1;
+  let rayLoad = -1;
+  let rayTime = -Infinity;
   let polling = false;
   setInterval(async () => {
     if (polling || !visible) return;
     polling = true;
     try {
-      const point = await invoke<Point>("avatar_pointer", { interactive: dragging || hover || controls.open });
+      const point = await invoke<Point>("avatar_pointer", { interactive: pointerId !== null || hover || controls.open });
+      const moved = point.x !== pointerPoint.x || point.y !== pointerPoint.y;
       pointerPoint=point;
-      if (!dragging && vrm) {
+      const now = performance.now();
+      if (pointerId === null && vrm && (moved || rayLoad !== loadVersion ||
+          (travel.moving || turning || mixer || generatedMotion) && rayFrame !== drawVersion && now - rayTime > 240)) {
+        rayFrame = drawVersion;
+        rayLoad = loadVersion;
+        rayTime = now;
         const near = Math.abs(point.x - travel.point.x) < Math.max(actorWidth, actorHeight) &&
                      Math.abs(point.y - (travel.point.y - actorHeight / 2)) < actorHeight;
-        if (near) {
-          ray.setFromCamera(new THREE.Vector2(point.x / innerWidth * 2 - 1, 1 - point.y / innerHeight * 2), camera);
+        if (near && bodyHitArea) hover = bodyHitArea.hit(point.x, innerHeight - point.y, modelHeight * actor.scale.x);
+        else if (near) {
+          camera.updateMatrixWorld();
+          ray.setFromCamera(rayPoint.set(point.x / innerWidth * 2 - 1, 1 - point.y / innerHeight * 2), camera);
           hover = ray.intersectObject(vrm.scene, true).length > 0;
         } else hover = false;
       }
+      if (moved && options.gaze && !dragging) wake();
     } catch { hover = false; } finally { polling = false; }
   }, 80);
-  canvas.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || !hover) return;
-    stand();
-    dragging = true; canvas.setPointerCapture(event.pointerId);
-    dragOffset = { x: travel.point.x - event.clientX, y: travel.point.y - event.clientY };
-  });
-  canvas.addEventListener("pointermove", event => {
-    if (dragging) travel.drag({ x: Math.max(24, Math.min(innerWidth - 24, event.clientX + dragOffset.x)),
-      y: Math.max(48, Math.min(innerHeight - 8, event.clientY + dragOffset.y)) });
-  });
-  const release = () => { if (dragging) { dragging = false; saveAnchor(); } };
-  canvas.addEventListener("contextmenu", event => { event.preventDefault(); if (hover) controls.show(event.clientX,event.clientY); });
-  canvas.addEventListener("pointerup", release);
-  canvas.addEventListener("lostpointercapture", release);
 } else if (PREVIEW) {
   window.addEventListener('message', async event => {
     if (event.source!==parent || event.origin!==location.origin) return;
     if (event.data?.kind==='preview-model' && event.data.bytes instanceof ArrayBuffer) {
       const url=URL.createObjectURL(new Blob([event.data.bytes]));
-      try { await load(url); options={...options,...event.data.options}; } finally { URL.revokeObjectURL(url); }
+      try { options={...options,...event.data.options}; applyLook(event.data.options?.look); await load(url); wake(); } finally { URL.revokeObjectURL(url); }
     } else if (event.data?.kind==='preview-clip' && event.data.bytes instanceof ArrayBuffer) {
       const url=URL.createObjectURL(new Blob([event.data.bytes]));
       try { await playMotion({animation:'custom',file:url,loop:event.data.loop}); } finally { URL.revokeObjectURL(url); }
-    } else if (event.data?.kind==='preview-motion') onEvent({...event.data,kind:'avatar_motion'});
+    } else if (event.data?.kind==='preview-visibility') { visible = event.data.visible === true; wake(); }
+    else if (event.data?.kind==='preview-motion') onEvent({...event.data,kind:'avatar_motion'});
     else if (event.data?.kind==='preview-seat') void requestSeat(event.data.surface);
-    else if (event.data?.kind==='preview-mouth') lips.push(event.data,performance.now()/1000);
-    else if (event.data?.kind==='preview-options') { previewAccessoryBytes=event.data.accessoryBytes??{}; options={...options,...event.data.options}; accessoryItems=event.data.options.accessories??[]; void accessories?.set(accessoryItems); }
+    else if (event.data?.kind==='preview-mouth') onEvent({...event.data,kind:'mouth'});
+    else if (event.data?.kind==='preview-options') { previewAccessoryBytes=event.data.accessoryBytes??{}; options={...options,...event.data.options}; applyLook(event.data.options?.look); accessoryItems=event.data.options.accessories??[]; void accessories?.set(accessoryItems).then(wake); wake(); }
   });
   parent.postMessage({kind:'preview-ready'},location.origin);
 } else if (params.get("demo")) {
   // Без приложения: показать, как персонаж слушает, думает и говорит.
   // Только для разработки в браузере: доступ к модели для численной проверки позы.
-  (window as any).__avatar = { vrm: () => vrm, layer: () => stateLayer, THREE };
+  (window as any).__avatar = { vrm: () => vrm, layer: () => stateLayer, hair: () => hairMotion?.count,
+    grip: () => carry?.grip(modelHeight, new THREE.Vector3()), THREE, renderCamera };
   const holdParam = params.get("state");
   const hold = (holdParam === "rest" ? "idle" : holdParam) as State | null;
   if (hold) setTimeout(() => {
     onEvent({ kind: "avatar", state: hold });
     if (holdParam === "rest") stateSince -= REST_AFTER + 1;           // сразу «давно без дела»
     if (hold === "error") setInterval(() => onEvent({ kind: "avatar", state: hold }), 2500);     // «ошибка» сама проходит — повторить для осмотра
-    if (hold === "speaking") setInterval(() => onEvent({ kind: "mouth", rate: 20, levels: Array.from({ length: 40 }, (_, k) => Math.abs(Math.sin(k * 0.9)) * 0.5) }), 1800);
+    if (hold === "speaking") setInterval(sampleSpeech, 1800);
     if (params.has('captions')) {
       const sample=()=>{
         onEvent({kind:'reply',text:'Хорошо! Я выполнила действие и продолжаю слушать вашу следующую просьбу.'});
@@ -685,12 +1011,14 @@ if (TAURI) {
     }
   }, 300);
   const states: State[] = ["listening", "thinking", "speaking", "confirm", "error", "idle"];
+  const sampleSpeech = () => onEvent({ kind: "mouth", duration: 1.65, delay: 0,
+    frames: Array.from({ length: 40 }, (_, k) => [.8 * Math.abs(Math.sin(k * .45)), 0, .13, 0, 0]) });
   let i = 0;
   if (!hold) setInterval(() => {
     const next = states[i++ % states.length];
     onEvent({ kind: "avatar", state: next });
     if (next === "speaking") {
-      onEvent({ kind: "mouth", rate: 20, levels: Array.from({ length: 40 }, (_, k) => Math.abs(Math.sin(k * 0.9)) * 0.5) });
+      sampleSpeech();
       onEvent({ kind: "reply", text: "Хорошо, хозяин! Таймер на пятнадцать минут поставлен." });
     }
   }, 2000);

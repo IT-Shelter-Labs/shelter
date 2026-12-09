@@ -66,6 +66,22 @@ class PersonaPackage(unittest.TestCase):
             again = package.install(path)
             self.assertNotEqual(again["id"], installed["id"], "повторный импорт не затирает")
 
+    def test_publish_import_retries_only_temporary_windows_locks(self):
+        class TemporaryWindowsLock(PermissionError):
+            winerror = 32
+
+        with patch.object(package.os, "name", "nt"), patch.object(package.os.path, "lexists", return_value=False), \
+                patch.object(package.os, "replace", side_effect=[TemporaryWindowsLock(), None]) as replace, \
+                patch.object(package.time, "sleep") as sleep:
+            package._publish_import("staging", "target")
+        self.assertEqual(replace.call_count, 2)
+        sleep.assert_called_once()
+
+        with patch.object(package.os.path, "lexists", return_value=True), patch.object(package.os, "replace") as replace:
+            with self.assertRaises(FileExistsError):
+                package._publish_import("staging", "target")
+        replace.assert_not_called()
+
     def test_missing_voice_gets_visible_status(self):
         path = self.export()["path"]
         with patch.object(personas, "USER_DIR", os.path.join(self.dir, "clean2")):

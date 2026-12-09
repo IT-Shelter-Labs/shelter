@@ -48,6 +48,19 @@ class WaveIO(unittest.TestCase):
 
 @unittest.skipUnless(native.LIBRARY,"compile native/ before running native integration tests")
 class NativeAudio(unittest.TestCase):
+    @unittest.skipUnless(native._LIP_ACOUSTIC, "build the current Rust lip-sync ABI first")
+    def test_lip_sync_matches_numpy_with_short_windows_and_long_fft_input(self):
+        from shelter_core import lip_sync
+        rng = np.random.default_rng(10)
+        for rate in (8000, 16000, 24000, 44100, 48000, 96000, 192000):
+            wave = rng.normal(0, .16, rate // 4).astype(np.float32)
+            for samples in (wave[:0], wave[:16], wave[:113], wave, wave[::2], np.column_stack((wave, -wave))):
+                with self.subTest(rate=rate, shape=samples.shape):
+                    with patch.object(native, "_LIP_ACOUSTIC", None):
+                        original = lip_sync.acoustic(rate, samples)
+                    result = lip_sync.acoustic(rate, samples)
+                    np.testing.assert_allclose(result, original, rtol=0, atol=0.000101)
+
     def test_resampler_matches_previous_filter_including_boundaries(self):
         from scipy.signal import resample_poly
         rng = np.random.default_rng(71)

@@ -8,13 +8,13 @@ export async function appliedVoiceStatus(restart = app.dirty) {
   if (!before.running) throw "Включите ассистента, чтобы прослушать голос.";
   await saveNow();
   if (restart) await api.coreRestart();
-  const engine = get<string>("tts.engine", "piper");
+  const engine = get<string>("tts.engine", "auto");
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     const core = await api.coreState();
     if (core.running && !core.stopping && (!restart || core.pid !== before.pid)) {
       const status = await api.status().catch(() => null);
-      if (status?.voice === engine) {
+      if (status && (status.voice === engine || engine === "auto" && (status.voice === "clone" || status.voice === "piper"))) {
         if (restart) {
           app.dirty = false;
           app.dirtyReasons = [];

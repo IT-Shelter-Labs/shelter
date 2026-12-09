@@ -25,7 +25,7 @@
   const sample = $derived(get<string>("tts.clone.reference", ""));
   const sampleText = $derived(get<string>("tts.clone.reference_text", ""));
   const characterSample = $derived(!!app.status?.persona?.id && app.status.persona.id !== "jarvis");
-  const cloneSelected = $derived(get("tts.engine") === "clone");
+  const cloneSelected = $derived(get("tts.engine") === "clone" || get("tts.engine", "auto") === "auto" && app.status?.voice === "clone");
   const phaseText: Record<string, string> = {
     checking: "Проверяю голос…", repairing: "Восстанавливаю компонент голоса…",
     downloading: "Скачиваю модель голоса…", loading: "Загружаю голос…",

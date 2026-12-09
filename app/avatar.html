@@ -6,7 +6,11 @@
     <title>Персонаж</title>
     <style>
       html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none; }
-      canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+      canvas { display: block; position: fixed; inset: 0 auto auto 0; width: 100%; height: 100%; cursor: grab; }
+      #avatar-backdrop { position:fixed; pointer-events:none; border-radius:20px; overflow:hidden; }
+      #avatar-backdrop[data-scene="studio"] { background: radial-gradient(ellipse at 50% 40%,#38525c,#111d27 75%); }
+      #avatar-backdrop[data-scene="night"] { background: radial-gradient(ellipse at 75% 16%,#c9d6f5 0 4%,transparent 5%),linear-gradient(165deg,#1d2c49,#121324 58%,#070b13); }
+      #avatar-backdrop[data-scene="sunset"] { background: radial-gradient(ellipse at 62% 56%,#ffc586 0 12%,transparent 13%),linear-gradient(155deg,#49355c,#ac6580 52%,#503447 80%); }
       #say {
         padding: 8px 12px; box-sizing:border-box;
         font: 500 13px/1.4 "Segoe UI", system-ui, sans-serif; color: #fff;
@@ -15,7 +19,7 @@
         max-height: 30vh; overflow: hidden; display:none;
       }
       #say.on { opacity: 1; display:block; }
-      #captions {position:fixed;z-index:3;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);display:grid;gap:6px;pointer-events:none;overflow:hidden;overflow-wrap:anywhere;}
+      #captions {position:fixed;top:0;left:0;z-index:3;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);display:grid;gap:6px;pointer-events:none;overflow:hidden;overflow-wrap:anywhere;}
       #err:empty {display:none;}
       #err {color: #ffb4c8; font: 12px "Segoe UI", sans-serif;
              text-shadow: 0 1px 2px #000; }
@@ -30,6 +34,7 @@
     </style>
   </head>
   <body>
+    <div id="avatar-backdrop" hidden aria-hidden="true"></div>
     <canvas id="stage"></canvas>
     <div id="captions" aria-live="polite"><div id="say"></div><div id="err"></div></div>
     <script type="module" src="/src/avatar/main.ts"></script>

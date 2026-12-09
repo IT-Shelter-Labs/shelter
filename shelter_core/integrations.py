@@ -48,10 +48,14 @@ class Client:
         self.process = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
+        # Bind reader to this session; a late EOF from an old process must
+        # never poison a new handshake after reconnect.
+        process, replies = self.process, self.replies
+
         def read():
             try:
                 while True:
-                    line = self.process.stdout.readline(1_000_001)
+                    line = process.stdout.readline(1_000_001)
                     if not line:
                         break
                     if len(line) > 1_000_000:
@@ -59,24 +63,25 @@ class Client:
                     message = json.loads(line)
                     if "method" in message:
                         if "id" in message:
-                            self._write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Client-side requests are not supported"}})
+                            self._write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Client-side requests are not supported"}}, process)
                     else:
-                        self.replies.put_nowait(message)
+                        replies.put_nowait(message)
             except Exception as error:
                 try:
-                    self.replies.put_nowait(error)
+                    replies.put_nowait(error)
                 except queue.Full:
                     pass
             finally:
                 try:
-                    self.replies.put_nowait(EOFError("MCP завершил соединение"))
+                    replies.put_nowait(EOFError("MCP завершил соединение"))
                 except queue.Full:
                     pass
         threading.Thread(target=read, name="mcp-reader", daemon=True).start()
 
-    def _write(self, message):
-        self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
-        self.process.stdin.flush()
+    def _write(self, message, process=None):
+        stream = (process or self.process).stdin
+        stream.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        stream.flush()
 
     def _http(self, message, timeout):
         url = self.config.get("url", "")
@@ -133,7 +138,11 @@ class Client:
             else:
                 if not self.process:
                     self._start()
-                self._write(message)
+                try:
+                    self._write(message)
+                except (OSError, ValueError):
+                    self.close()
+                    raise RuntimeError("Соединение MCP разорвано; запрос не повторялся") from None
                 if notification:
                     return {}
                 deadline = time.monotonic() + timeout
@@ -148,7 +157,8 @@ class Client:
                     except queue.Empty:
                         continue
                     if isinstance(reply, Exception):
-                        raise reply
+                        self.close()
+                        raise RuntimeError(f"{reply}; запрос не повторялся") from reply
                     if reply.get("id") == message["id"]:
                         break
             if reply.get("error"):
@@ -157,6 +167,8 @@ class Client:
 
     def discover(self):
         with self.lock:
+            if self.process is not None and self.process.poll() is not None:
+                self.close()
             if not self.ready:
                 response = self.rpc("initialize", {"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "jarvis", "version": "2.0.0"}})
                 self.protocol = response.get("protocolVersion", VERSION)
@@ -176,16 +188,32 @@ class Client:
             return self.tools
 
     def close(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        with self.lock:
+            process, self.process = self.process, None
+            self.replies = queue.Queue(maxsize=256)
+            self.session = ""
+            self.protocol = VERSION
+            self.tools = None
+            self.ready = False
+            if process is None:
+                return
             try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-        if self.process:
-            self.process.stdin.close()
-            self.process.stdout.close()
-        self.ready = False
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                for stream in (process.stdin, process.stdout):
+                    if stream:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
 
 
 def servers(config):
@@ -231,7 +259,7 @@ def definitions(config):
     return result[:24]
 
 
-def execute(config, argument, confirmed=False, *, max_chars=12000):
+def execute(config, argument, confirmed=False, *, max_chars=12000, include_structured=False):
     from shelter_core.agent_runtime import validate
     request = json.loads(argument)
     server = next((s for s in servers(config) if s.get("id") == request.get("server") and s.get("enabled")), None)
@@ -247,7 +275,12 @@ def execute(config, argument, confirmed=False, *, max_chars=12000):
         return "say", f"Разрешить {server['id']} выполнить {request['tool']} с параметрами {json.dumps(request['arguments'], ensure_ascii=False)}? Скажите «да» или «нет»."
     result = connection.rpc("tools/call", {"name": request["tool"], "arguments": request["arguments"]})
     text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
-    return ("fail" if result.get("isError") else "data"), text[:max_chars] or "Инструмент вернул результат без текста"
+    text = text[:max_chars] or "Инструмент вернул результат без текста"
+    if result.get("isError"):
+        return "fail", text
+    if include_structured:
+        return "data", {"text": text, "data": result.get("structuredContent")}
+    return "data", text
 
 
 def stop():

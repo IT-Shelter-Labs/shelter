@@ -60,7 +60,7 @@ internal class ModelDownloads(private val context: Context) {
         localIssue()?.let { throw IllegalStateException(it) }
         val folder = local.parentFile!!
         folder.mkdirs()
-        val partial = File(folder, "qwen.download.litertlm")
+        val partial = File.createTempFile("qwen.download-", ".litertlm", folder)
         try {
             fetch(
                 "https://huggingface.co/litert-community/Qwen3-0.6B-int4/resolve/01d8620f3233a158edc2aa2c84f5d5e3fa0c02c0/qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm",
@@ -78,16 +78,17 @@ internal class ModelDownloads(private val context: Context) {
         val folder = wake.parentFile!!
         folder.mkdirs()
         require(folder.usableSpace > 210_000_000L) { "Освободите 210 МБ для пакета распознавания." }
-        val archive = File(folder, "vosk.part")
-        val staging = File(folder, "extract")
+        val staging = Files.createTempDirectory(folder.toPath(), "wake-").toFile()
         try {
+            val archive = File(staging, "vosk.part")
+            val unpack = File(staging, "extract")
             // The upstream model is also mirrored by Rhasspy. Pin its published file digest.
             fetch(
                 "https://huggingface.co/rhasspy/vosk-models/resolve/e7ac2109d134b5f2404ba95389b2fb51916d4cab/${language.directory}/${language.model}.zip?download=true",
                 archive, 60_000_000L, progress, language.checksum,
             )
-            staging.mkdirs()
-            val root = staging.canonicalPath + File.separator
+            unpack.mkdirs()
+            val root = unpack.canonicalPath + File.separator
             var unpacked = 0L
             var entries = 0
             ZipInputStream(archive.inputStream().buffered()).use { zip ->
@@ -95,7 +96,7 @@ internal class ModelDownloads(private val context: Context) {
                 while (true) {
                     ensureActive()
                     val entry = zip.nextEntry ?: break
-                    val target = File(staging, entry.name).canonicalFile
+                    val target = File(unpack, entry.name).canonicalFile
                     require(++entries <= 100 && target.path.startsWith(root)) { "Неверный пакет распознавания." }
                     if (entry.isDirectory) target.mkdirs()
                     else {
@@ -114,11 +115,11 @@ internal class ModelDownloads(private val context: Context) {
                     zip.closeEntry()
                 }
             }
-            val prepared = File(staging, wake.name)
+            val prepared = File(unpack, wake.name)
             require(File(prepared, "am/final.mdl").isFile && File(prepared, "conf/model.conf").isFile) { "В пакете нет модели Vosk." }
             ensureActive()
             Files.move(prepared.toPath(), wake.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } finally { archive.delete(); staging.deleteRecursively() }
+        } finally { staging.deleteRecursively() }
     }
 
     private suspend fun fetch(url: String, file: File, max: Long, progress: (Int) -> Unit, sha: String? = null) =

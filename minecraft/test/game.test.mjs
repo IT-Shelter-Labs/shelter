@@ -8,6 +8,11 @@ const require = createRequire(import.meta.url);
 
 test('only declared game skills, resources and quantities cross IPC', () => {
   assert.deepEqual(command({ op: 'mine', item: 'oak_log', count: 4, trail: 'ignored' }), { op: 'mine', item: 'oak_log', count: 4 });
+  for (const op of ['give', 'give_stock', 'deliver']) {
+    const stack = { op, item: 'cooked_beef', count: 500 };
+    assert.deepEqual(command(stack), stack);
+    assert.throws(() => command({ ...stack, count: Number.MAX_SAFE_INTEGER + 1 }), /bad_command/);
+  }
   for (const input of [null, { op: 'exec' }, { op: 'say', text: '\u200b /op fake' },
     { op: 'mine', item: 'bedrock', count: 1 }, { op: 'craft', item: '/give', count: 1 },
     { op: 'set_mode', mode: 'creative @a' },
@@ -77,4 +82,24 @@ test('queued tasks run in order and can be cancelled independently', async () =>
   assert.equal(jobs.active.id, 3);
   await jobs.active.done;
   assert.deepEqual(completed, [[2, 'stopped'], [1, 'done'], [3, 'done']]);
+});
+
+test('a replaced follow job cannot time out its replacement', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const results = [];
+  let releaseFollow, releaseCraft;
+  const jobs = new Jobs(() => {}, job => results.push(job));
+  jobs.start(1, 'follow', () => new Promise(resolve => { releaseFollow = resolve; }), 100);
+  const old = jobs.active.done;
+  await Promise.resolve();
+  jobs.replaceFollow();
+  jobs.start(2, 'craft', () => new Promise(resolve => { releaseCraft = resolve; }), 1000);
+  const current = jobs.active.done;
+  await Promise.resolve();
+  t.mock.timers.tick(100);
+  releaseCraft('crafted');
+  await current;
+  releaseFollow();
+  await old;
+  assert.deepEqual(results.map(({ id, state }) => [id, state]), [[2, 'done'], [1, 'replaced']]);
 });

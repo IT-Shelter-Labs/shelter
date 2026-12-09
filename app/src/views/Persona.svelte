@@ -16,10 +16,17 @@
   import AvatarPortrait from "../components/AvatarPortrait.svelte";
   import Reactor from "../components/Reactor.svelte";
   import { app, get, set, saveNow, setGuard, toast, toastError } from "../lib/store.svelte";
+  import { piperVoices, sileroVoices } from "../lib/voiceLabels";
   import { leaveDraft } from "../lib/navigation";
-  import { api, on, type Persona } from "../lib/api";
+  import { api, on, type AvatarCatalogEntry, type Persona } from "../lib/api";
+  import catalogAssets from "../../../shelter_core/avatar_catalog.json";
+
+  const catalogPortraits = new Map(catalogAssets.models.map(model =>
+    ["download-" + model.sha256.slice(0, 20), `avatar-portraits/${model.id}.png`]));
 
   let list = $state<Persona[]>([]);
+  let catalog = $state<AvatarCatalogEntry[]>([]);
+  let catalogError = $state("");
   let active = $state("jarvis");
   let draft = $state<Persona | null>(null);
   let originalDraft = "";
@@ -50,9 +57,24 @@
     try {
       const data = await api.personas();
       list = data.personas;
+      catalog = data.catalog ?? [];
       active = data.active;
     } catch (e) {
       toastError(e);
+    }
+  }
+
+  async function downloadModel(model: AvatarCatalogEntry) {
+    busy = "download:" + model.id;
+    catalogError = "";
+    try {
+      await api.downloadAvatar(model.id);
+      await refresh();
+      toast("3D-облик подключён", "success");
+    } catch (error) {
+      catalogError = String(error);
+    } finally {
+      busy = "";
     }
   }
 
@@ -261,8 +283,6 @@
   }
 
   const fileName = (path?: string) => (path ? path.split(/[\\/]/).pop() : "");
-  const sileroVoices = ["xenia", "kseniya", "baya", "aidar", "eugene"];
-  const piperVoices = [{ value: "irina", label: "Ирина" }, { value: "ruslan", label: "Руслан" }, { value: "dmitri", label: "Дмитрий" }, { value: "denis", label: "Денис" }];
 
   async function exportPersona(p: Persona) {
     const path = await saveFile({ defaultPath: `${p.name}.jarvis-persona.zip`, filters: [{ name: "Пакет персонажа", extensions: ["zip"] }] });
@@ -306,7 +326,8 @@
     {#each list as p (p.id)}
       <div class="card persona {p.id === active ? 'on' : ''}">
         {#if p.id === "jarvis"}<div class="reactor-portrait" role="img" aria-label={uiText("Реактор " + String(p.name))}><Reactor size={150} animated={false} /></div>
-        {:else}<AvatarPortrait path={p.avatar?.preview} name={p.builtin ? uiText(p.name) : p.name} />{/if}
+        {:else}<AvatarPortrait path={p.avatar?.preview} fallback={catalogPortraits.get(p.id)}
+          name={p.builtin ? uiText(p.name) : p.name} />{/if}
         <div class="head">
           <span class="badge">{uiText(p.avatar?.type === "vrm" ? "3D" : p.builtin && p.id !== "jarvis" ? "Облик отдельно" : "HUD")}</span>
           <h3>{p.builtin ? uiText(p.name) : p.name}</h3>
@@ -345,6 +366,28 @@
       <button class="btn" disabled={busy !== ""} onclick={restoreLocal}><Upload size={14} /> {uiText(busy === "restore" ? "Переношу облики и голоса…" : "Перенести из прежней установки")}</button>
     </div>
   </div>
+
+  {#if catalog.length}
+    <section class="card catalog" aria-labelledby="avatar-catalog-heading">
+      <h2 id="avatar-catalog-heading">{uiText("Каталог 3D-персонажей")}</h2>
+      {#each catalog as model (model.id)}
+        <div class="catalog-row">
+          <div class="catalog-label">
+            <strong>{uiText(model.name)}</strong>
+            <button type="button" class="catalog-author" onclick={() => openUrl(model.source).catch(toastError)}>
+              {model.author}
+            </button>
+          </div>
+          <span class="dim">{(model.bytes / (1024 * 1024)).toFixed(1)} {uiText("МБ")}</span>
+          <button type="button" class="btn" disabled={busy !== "" || model.installed} onclick={() => downloadModel(model)}>
+            {#if model.installed}<Check size={14} />{:else}<Download size={14} />{/if}
+            {uiText(model.installed ? "Установлен" : busy === "download:" + model.id ? "Загрузка…" : "Скачать")}
+          </button>
+        </div>
+      {/each}
+      {#if catalogError}<p class="voice-status" role="alert">{catalogError}</p>{/if}
+    </section>
+  {/if}
 
   <div class="card">
     <div class="caps">{uiText("Окно персонажа")}</div>
@@ -400,7 +443,7 @@
     {/if}
     <Setting title={uiText("Запасной голос")} hint={uiText("Без видеокарты: Silero (если установлен) или Piper")}>
       <select value={draft.voice?.silero ?? "xenia"} onchange={(e) => draft && (draft.voice = { ...draft.voice, silero: e.currentTarget.value })}>
-        {#each sileroVoices as v}<option value={v}>{v}</option>{/each}
+        {#each sileroVoices as { value, label } (value)}<option {value}>{uiText(label)}</option>{/each}
       </select>
       <select value={draft.voice?.piper ?? "irina"} onchange={(e) => draft && (draft.voice = { ...draft.voice, piper: e.currentTarget.value })}>
         {#each piperVoices as v}<option value={v.value}>{uiText(v.label)}</option>{/each}
@@ -476,6 +519,14 @@
 {/if}
 
 <style>
+  .catalog h2 { margin: 0 0 .5rem; text-wrap: balance; overflow-wrap: break-word; }
+  .catalog-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: .75rem; padding: .5rem 0; border-top: 1px solid var(--line-2); }
+  .catalog-label { min-width: 0; overflow-wrap: anywhere; }
+  .catalog-author { display: block; padding: .25rem 0; background: none; border: 0; color: var(--muted); text-decoration: underline; cursor: pointer; }
+  .catalog-author:focus-visible, .catalog-row .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+  .catalog-row .btn { white-space: nowrap; }
+  .catalog-row .btn:active { transform: translateY(1px); }
+  .catalog-row .btn:disabled { opacity: .65; }
   .reactor-portrait { height: 190px; display: grid; place-items: center; border-radius: 12px; margin-bottom: 6px; overflow: hidden; background: radial-gradient(ellipse at 50% 50%, #227a9b38, #091825b3 63%, #08101c); border: 1px solid #8bddf21a; }
   .add-col { display: flex; flex-direction: column; gap: 8px; }
   .add-col .add { flex: 1; }

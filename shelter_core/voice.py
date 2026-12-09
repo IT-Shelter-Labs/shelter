@@ -317,7 +317,7 @@ def _wait_for_clone():
     говорить чужим голосом. Упал или нет видеокарты — сразу запасной голос."""
     from shelter_core import neural
     deadline = time.monotonic() + CLONE_WAIT
-    while time.monotonic() < deadline and neural.loading():
+    while time.monotonic() < deadline and (neural.loading() or neural.status()["phase"] == "checking"):
         if clone_ready(0.5):
             return True
         tasks.check()
@@ -582,6 +582,8 @@ def _save_speech_levels(values):
 INBOX = queue.Queue()
 # Горячая клавиша приложения (push-to-talk): слушать команду без слова «Джарвис».
 ARM = threading.Event()
+# A one-shot turn may only be reopened by a new hotkey press or a real wake word.
+HOTKEY_GUARD = threading.Event()
 RESUME = threading.Event()
 STOP_LISTENING = threading.Event()
 
@@ -1001,6 +1003,7 @@ def listen(cap, config, events, stop):
     from shelter_core import bus, telegram_drafts
 
     STOP_LISTENING.clear()
+    HOTKEY_GUARD.clear()
     SetLogLevel(-1)   # vosk иначе сыплет своими LOG-строками при загрузке модели
     wake = config.get("wake") or {}
     model = Model(wake["model_path"])
@@ -1011,6 +1014,7 @@ def listen(cap, config, events, stop):
     commands = config.get("commands") or []
     verbose = bool(config.get("verbose"))
     armed_until = 0.0
+    single_until = single_hard_until = 0.0
     telegram_voice_ticket = None
     telegram_voice_submitted = False
 
@@ -1116,9 +1120,21 @@ def listen(cap, config, events, stop):
             speech_levels.append(utterance_peak)
             _save_speech_levels(list(speech_levels))
 
+    def consume_hotkey():
+        """Consume the press before dispatch: a fast reply must not re-arm it."""
+        nonlocal single_until, single_hard_until, armed_until
+        if not single_until:
+            return False
+        single_until = single_hard_until = armed_until = 0.0
+        LISTENING.clear()
+        HEARING.clear()
+        return True
+
     def finish_command(command):
         """После команды либо продолжить диалог, либо снять режим ожидания."""
         nonlocal armed_until
+        if HOTKEY_GUARD.is_set():
+            return
         if command.get("keep_listening"):
             LISTENING.set()
             armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
@@ -1126,13 +1142,20 @@ def listen(cap, config, events, stop):
             LISTENING.clear()
             armed_until = 0.0
 
-    def accept(command, text):
+    def accept(command, text, *, spoken=False):
         """Опасные команды сначала переспрашивают, остальные идут сразу."""
-        ask = command.get("confirm")
-        if ask:
+        once = spoken and consume_hotkey()
+        if once:
+            command = {**command, "keep_listening": False}
+        prompt = command.get("confirm")
+        if prompt:
             CONFIRMATIONS.request(command, confirm_timeout)
             print(f">> CONFIRM REQUIRED  //  {text}")
-            events.put(("confirm", ask if isinstance(ask, dict) else {"text": ask}))
+            prompt = prompt if isinstance(prompt, dict) else {"text": prompt}
+            if once:
+                prompt = {"text": str(prompt.get("text") or "Подтвердите действие.") +
+                          " Нажмите кнопку ещё раз и скажите «да» или «нет»."}
+            events.put(("confirm", prompt))
             return command, time.monotonic() + confirm_timeout
         print(f">> COMMAND ACCEPTED  //  {text}")
         events.put(("command", command))
@@ -1144,8 +1167,9 @@ def listen(cap, config, events, stop):
         чтобы разговор можно было продолжить без повторного обращения."""
         nonlocal armed_until
         # Пока Джарвис думает над прошлым — в очередь, а не вместо него.
+        once = consume_hotkey()
         events.put(("ask", {"text": question, "queue": True} if THINKING.is_set() else question))
-        if follow_up > 0:
+        if not once and follow_up > 0:
             armed_until = time.monotonic() + follow_up + ask_grace
 
     def pcm16(chunk):
@@ -1156,9 +1180,12 @@ def listen(cap, config, events, stop):
         follow_up > 0 дополнительно ограничивает это время сверху."""
         if not LISTENING.is_set():
             return False
+        if HOTKEY_GUARD.is_set():
+            now = time.monotonic()
+            return now < single_hard_until and (now < single_until or in_utterance)
         return follow_up <= 0 or time.monotonic() < armed_until
 
-    def refine(text, audio, kws_called=False):
+    def refine(text, audio, kws_called=False, hotkey_utterance=False):
         """Фразу для Джарвиса переслушать GigaAM; чужие разговоры — не тратить время.
         kws_called — имя поймал KWS, а в тексте vosk его может и не быть."""
         if not text:
@@ -1168,7 +1195,7 @@ def listen(cap, config, events, stop):
             if kws_called and not match(text, words, commands)[0]:
                 return asr.called_transcript(text, words)
             return text
-        if not (called or armed() or CONFIRMATIONS.active()):
+        if not (called or hotkey_utterance or armed() or CONFIRMATIONS.active()):
             return text
         started = time.perf_counter()
         better = asr.transcribe(audio)
@@ -1203,6 +1230,7 @@ def listen(cap, config, events, stop):
             preroll.clear()
             barge_window.clear()
             buf = barge_buf = np.zeros(0, dtype=np.float32)
+            consume_hotkey()
             armed_until = utterance_peak = 0.0
             last_voice = 0.0
             in_utterance = woke_on_partial = kws_woke = vosk_idle = False
@@ -1251,11 +1279,20 @@ def listen(cap, config, events, stop):
         now = time.monotonic()
         pending = CONFIRMATIONS.active()
         if CONFIRMATIONS.expire():
-            events.put(("listen_timeout", None))
-            LISTENING.clear()
+            if not single_until:
+                events.put(("listen_timeout", None))
+                LISTENING.clear()
             pending = None
+        if single_until:
+            if now >= single_hard_until or (now >= single_until and not in_utterance):
+                consume_hotkey()
+                rec.Reset()
+                utterance.clear()
+                preroll.clear()
+                in_utterance = woke_on_partial = kws_woke = False
+                events.put(("listen_timeout", None))
         # Expire silence, never an utterance or an outstanding response.
-        if (SPEAKING.is_set() or in_utterance or THINKING.is_set()) and LISTENING.is_set() and follow_up > 0:
+        elif (SPEAKING.is_set() or in_utterance or THINKING.is_set()) and LISTENING.is_set() and follow_up > 0:
             # Не отнимать из окна ожидания время, пока сам Джарвис говорит.
             armed_until = now + follow_up
         elif (not pending and LISTENING.is_set() and follow_up > 0
@@ -1273,22 +1310,38 @@ def listen(cap, config, events, stop):
 
         if RESUME.is_set():
             RESUME.clear()
-            if not telegram_voice_ticket:
+            if not telegram_voice_ticket and not HOTKEY_GUARD.is_set():
                 if not in_utterance:
                     rec.Reset()               # человек уже говорит — начатую фразу не сбрасывать
                 LISTENING.set()
                 armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
 
         if ARM.is_set():
-            # Горячая клавиша (push-to-talk) — то же, что сказать «Джарвис».
             ARM.clear()
             if not telegram_voice_ticket:
-                if SPEAKING.is_set():
+                if SPEAKING.is_set() and not CONFIRMATIONS.active():
                     stop_speaking()
                 print(">> HOTKEY  //  AWAITING ORDERS")
                 rec.Reset()
+                if spotter:
+                    spotter.reset(kws_stream)
+                utterance.clear()
+                preroll.clear()
+                buf = np.zeros(0, dtype=np.float32)
+                in_utterance = woke_on_partial = kws_woke = False
+                HEARING.clear()
                 LISTENING.set()
-                armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
+                pressed = time.monotonic()
+                if (config.get("wake") or {}).get("hotkey_once", True):
+                    HOTKEY_GUARD.set()
+                    wait = follow_up if follow_up > 0 else 12.0
+                    single_until = pressed + wait
+                    single_hard_until = pressed + max(60.0, wait)
+                    armed_until = 0.0
+                else:
+                    HOTKEY_GUARD.clear()
+                    single_until = single_hard_until = 0.0
+                    armed_until = pressed + follow_up if follow_up > 0 else 0.0
                 events.put(("wake", "visual"))
 
         try:
@@ -1317,11 +1370,14 @@ def listen(cap, config, events, stop):
                         if word in words:
                             # «Джарвис» поверх ответа — замолчать и слушать новую команду.
                             print(">> BARGE-IN  //  AWAITING ORDERS")
+                            if not single_until:
+                                HOTKEY_GUARD.clear()
                             LISTENING.set()
                             armed_until = time.monotonic() + follow_up
                             events.put(("wake", "visual"))
                         else:
                             print(f">> BARGE-IN  //  {word.upper()}")
+                            consume_hotkey()
                             LISTENING.clear()
                             armed_until = 0.0
                             events.put(("listen_timeout", None))
@@ -1427,6 +1483,9 @@ def listen(cap, config, events, stop):
         if not flush:
             utterance.append(x)
 
+        # Capture authorization while the utterance is still active. A long
+        # utterance or slow second-pass recognizer must not lose its hotkey press.
+        hotkey_utterance = bool(single_until and armed())
         if flush:
             in_utterance = False
             HEARING.clear()
@@ -1482,7 +1541,7 @@ def listen(cap, config, events, stop):
             continue
         else:
             # A partial wake is a boundary, even if Vosk omitted the name from the final transcript.
-            text = strip_ack(refine(text, audio, kws_called or woke_on_partial), config)
+            text = strip_ack(refine(text, audio, kws_called or woke_on_partial, hotkey_utterance), config)
         if STOP_LISTENING.is_set() or not text:
             continue
         # «Стоп» в разговоре — оборвать всё и закрыться сразу: и когда Джарвис
@@ -1495,6 +1554,7 @@ def listen(cap, config, events, stop):
             stop_speaking()
             events.put(("interrupt", None))
             events.put(("listen_timeout", None))      # закрыть окно и разговор
+            consume_hotkey()
             LISTENING.clear()
             armed_until = 0.0
             woke_on_partial = False
@@ -1508,17 +1568,19 @@ def listen(cap, config, events, stop):
             if soft == "cancel":
                 CONFIRMATIONS.clear()
                 events.put(("interrupt", None))
-            LISTENING.set()
-            armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
+            if not consume_hotkey() and not HOTKEY_GUARD.is_set():
+                LISTENING.set()
+                armed_until = (time.monotonic() + follow_up) if follow_up > 0 else 0.0
             continue
         if verbose:
             state = "жду команду" if armed() else "жду обращения"
             print(f"   [слышу] {text!r}   ({state})")
 
+        ready = hotkey_utterance or armed()
         # Узнавание хозяина (по желанию): чужой голос — из голосового чата, стрима,
         # YouTube — не командует компьютером. Проверяем только фразы для Джарвиса.
         called_now = match(text, words, commands)[0]
-        if (owner_check and (called_now or armed() or CONFIRMATIONS.active())
+        if (owner_check and (called_now or ready or CONFIRMATIONS.active())
                 and not speaker.is_owner(audio, config)):
             woke_on_partial = False
             mode = ((wake.get("owner") or {}).get("mode") or "soft")
@@ -1532,15 +1594,23 @@ def listen(cap, config, events, stop):
             continue
 
         from shelter_core import avatar_motion
-        if (called_now or armed()) and avatar_motion.active_stop(text):
+        if (called_now or ready) and avatar_motion.active_stop(text):
+            consume_hotkey()
             events.put(("interrupt", None))
             continue
-        kind, confirmed = CONFIRMATIONS.resolve(text, config)
-        if kind:
-            events.put((kind, confirmed))
-            if confirmed:
-                finish_command(confirmed)
-            continue
+        # A bare «да» from a conversation cannot accept an offer after one-shot.
+        if not HOTKEY_GUARD.is_set() or called_now or ready:
+            kind, confirmed = CONFIRMATIONS.resolve(rest_now if called_now else text, config)
+            if kind:
+                consume_hotkey()
+                if HOTKEY_GUARD.is_set():
+                    LISTENING.clear()
+                    if confirmed:
+                        confirmed = {**confirmed, "keep_listening": False}
+                events.put((kind, confirmed))
+                if confirmed:
+                    finish_command(confirmed)
+                continue
 
         heard, command, rest = match(text, words, commands)
         if heard and THINKING.is_set():
@@ -1555,8 +1625,10 @@ def listen(cap, config, events, stop):
         early = woke_on_partial      # обращение уже отработало по частичному
         woke_on_partial = False
         if heard:
+            if not single_until:
+                HOTKEY_GUARD.clear()
             if command:
-                pending, pending_until = accept(command, text)
+                pending, pending_until = accept(command, text, spoken=True)
             elif rest:
                 if not early:
                     events.put(("wake", "visual"))
@@ -1575,9 +1647,11 @@ def listen(cap, config, events, stop):
 
         # Пауза между "Джарвис" и командой заставляет vosk отдать их двумя
         # фразами: во второй обращения уже нет, поэтому ловим её по окну.
-        if armed():
+        if ready:
             command = find_command(text.lower(), commands)
             if command:
-                pending, pending_until = accept(command, text)
+                pending, pending_until = accept(command, text, spoken=True)
             elif len(text) > 2:
                 ask(text.lower())
+            else:
+                consume_hotkey()

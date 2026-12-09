@@ -6,12 +6,20 @@ import os
 from pathlib import Path
 import re
 
+from shelter_core.speech_text import HUNDREDS as HUNDRED_WORDS, TENS as TEN_WORDS
+
 
 NUMBERS = dict(zip("один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать".split(), range(1, 17)))
 NUMBERS.update(одну=1, одно=1, две=2)
 NUMBERS.update(двух=2, трех=3, четырех=4, пяти=5, шести=6, семи=7, восьми=8,
                девяти=9, десяти=10, одиннадцати=11, двенадцати=12, тринадцати=13,
                четырнадцати=14, пятнадцати=15, шестнадцати=16)
+TENS = {word: n * 10 for n, word in enumerate(TEN_WORDS) if word}
+HUNDREDS = {word: n * 100 for n, word in enumerate(HUNDRED_WORDS) if word}
+THOUSANDS = {"тысяча", "тысячу", "тысячи", "тысяч"}
+NUMBERS.update(ноль=0, одна=1, семнадцать=17, восемнадцать=18, девятнадцать=19)
+MAX_SAFE_COUNT = 2**53 - 1
+TRANSFER_OPERATIONS = {"give", "give_stock", "deliver"}
 ITEMS = {
     "oak_log": (r"дубов\w* (?:бревен|бревн\w*|дерев\w*|древесин\w*)", r"(?:дуб|бревен|бревн\w*|дерев(?:о|а|ьев)|древесин\w*)"),
     "spruce_log": (r"елов\w* (?:бревен|бревн\w*|древесин\w*)", r"ель"),
@@ -24,6 +32,7 @@ ITEMS = {
     "planks": (r"(?:люб\w+ )?дос(?:ки|ка|ок|ку)",), "axe": (r"топор\w*",),
     "pickaxe": (r"кирк\w*",), "sword": (r"меч\w*",), "shovel": (r"лопат\w*",),
     "stick": (r"пал(?:ки|ка|ок|ку)",), "crafting_table": (r"верстак\w*",), "torch": (r"факел\w*",),
+    "cooked_beef": (r"стейк(?:а|ов|и)?", r"жарен\w* говядин\w*"),
 }
 GAME_NAME = r"(?:майнкрафт[еа]?|minecraft)"
 MOD_ITEM = r"[a-z0-9][a-z0-9_.-]{0,31}:[a-z0-9][a-z0-9_./-]{0,63}"
@@ -34,7 +43,44 @@ MODEL_SKILLS = ("status, position, nearby, game_mode, come, follow, guard, eat, 
                 "give|deliver|mine|craft|equip|obtain <item> <count>; build <wall|floor|line> <item> <count>. "
                 "Составная цель: sequence <команда> | <команда> (до 5 действий, без follow и guard). "
                 "item — английский ID Minecraft или группа planks, log, pickaxe, axe, shovel, sword. "
-                "Для любых досок используй planks. Количество 1–16. give ищет предмет и рецепты, deliver готовит и приносит.")
+                "Для любых досок используй planks. Количество 1–16, для give и deliver — по наличию в инвентаре. "
+                "Для передачи до 64 предметов give и deliver могут подготовить недостающее.")
+
+
+def _spoken_number(words):
+    remaining = list(words)
+    count = 0
+    if remaining[0] in ("тысяча", "тысячу"):
+        remaining.pop(0)
+        count = 1000
+    elif len(remaining) >= 2 and remaining[1] in THOUSANDS and 1 <= NUMBERS.get(remaining[0], 0) <= 9:
+        count = NUMBERS[remaining[0]] * 1000
+        del remaining[:2]
+    if remaining and remaining[0] in HUNDREDS:
+        count += HUNDREDS[remaining.pop(0)]
+    tens = remaining and remaining[0] in TENS
+    if tens:
+        count += TENS[remaining.pop(0)]
+    if remaining:
+        units = NUMBERS.get(remaining[0])
+        if len(remaining) != 1 or units is None or (tens and not 1 <= units <= 9):
+            return None
+        return count + units
+    return count or None
+
+
+def _quantity(parts):
+    """Return a leading or trailing quantity and the item words left over."""
+    for leading in (True, False):
+        word = parts[0] if leading else parts[-1]
+        if re.fullmatch(r"[0-9]+", word):
+            count = int(word) if len(word) <= 16 else MAX_SAFE_COUNT + 1
+            return count, parts[1:] if leading else parts[:-1]
+        for size in range(min(len(parts), 5), 0, -1):
+            count = _spoken_number(parts[:size] if leading else parts[-size:])
+            if count is not None:
+                return count, parts[size:] if leading else parts[:-size]
+    return None, parts
 
 
 @lru_cache(maxsize=4096)
@@ -121,7 +167,9 @@ def model_command(text):
         return {"op": "set_mode", "mode": parts[1]}
     if len(parts) in (3, 4):
         op, item, count = parts[0], parts[-2].removeprefix("minecraft:"), parts[-1]
-        if not re.fullmatch(r"[a-z0-9_]{1,48}|" + MOD_ITEM, item) or not re.fullmatch(r"(?:[1-9]|1[0-6])", count):
+        limit = MAX_SAFE_COUNT if op in TRANSFER_OPERATIONS else 16
+        if (not re.fullmatch(r"[a-z0-9_]{1,48}|" + MOD_ITEM, item)
+                or not re.fullmatch(r"[1-9][0-9]{0,15}", count) or int(count) > limit):
             return None
         command = {"op": op, "item": item, "count": int(count)}
         if len(parts) == 4 and op == "build" and parts[1] in {"wall", "floor", "line"}:
@@ -186,36 +234,36 @@ def parse(text, version=""):
         if material and material["op"] == "craft":
             shape = {"стену": "wall", "ряд": "line", "линию": "line", "площадку": "floor", "пол": "floor"}.get(building[1], building[1])
             return {**material, "op": "build", "shape": shape,
-                    "count": material["count"] if re.search(r"\d|\b(?:" + "|".join(NUMBERS) + r")\b", building[2]) else 4}
+                    "count": material["count"] if _quantity(building[2].split())[0] is not None else 4}
     equip = re.fullmatch(r"(?:возьми в руку|экипируй|equip|hold) (.+)", text)
     if equip:
         selected = parse("дай " + equip[1], version)
         if selected and selected["op"] == "give":
             return {**selected, "op": "equip", "count": 1}
-    delivery = re.fullmatch(r"(?:подготовь и принеси(?: мне)?|prepare and bring(?: me)?) (.+)", text)
-    if delivery:
-        result = parse("скрафти " + delivery[1], version)
-        if result and result["op"] == "craft":
-            return {**result, "op": "deliver"}
-        return result if result and result["op"] == "invalid" else {"op": "invalid", "error": "item"}
-    action = re.fullmatch(r"(добудь|добывай|добыть|достань|собери|накопай|выкопай|сломай|сруби|наруби|скрафти|сделай|создай|передай|отдай|дай|принеси|mine|collect|craft|give)(?: мне| me)? (.+)", text)
+    action = re.fullmatch(
+        r"(подготовь и принеси|prepare and bring|добудь|добывай|добыть|достань|собери|накопай|выкопай|"
+        r"сломай|сруби|наруби|скрафти|сделай|создай|передай|отдай|дай|принеси|mine|collect|craft|give)(?: мне| me)? (.+)", text)
     if not action:
         return None
     verb, target = action.groups()
-    operation = "craft" if verb in ("скрафти", "сделай", "создай", "craft") else "give" if verb in ("передай", "отдай", "дай", "принеси", "give") else "mine"
-    parts = target.split()
-    raw_count = next((part for part in (parts[0], parts[-1]) if (part.isascii() and part.isdigit()) or part in NUMBERS), None)
-    count = 1
-    if raw_count:
-        count = NUMBERS[raw_count] if raw_count in NUMBERS else int(raw_count) if len(raw_count) <= 3 else 17
-        parts.pop(0 if parts[0] == raw_count else -1)
-    if not 1 <= count <= 16:
-        return {"op": "invalid", "error": "count"}
+    if verb in ("подготовь и принеси", "prepare and bring"):
+        operation = "deliver"
+    elif verb in ("скрафти", "сделай", "создай", "craft"):
+        operation = "craft"
+    elif verb in ("передай", "отдай", "дай", "принеси", "give"):
+        operation = "give"
+    else:
+        operation = "mine"
+    raw_count, parts = _quantity(target.split())
+    count = 1 if raw_count is None else raw_count
+    limit = MAX_SAFE_COUNT if operation in TRANSFER_OPERATIONS else 16
+    if not 1 <= count <= limit:
+        return {"op": "invalid", "error": "transfer_count" if operation in TRANSFER_OPERATIONS else "count"}
     if len(parts) > 1 and parts[0] in ("блок", "блока", "блоков", "штук", "штуки", "штуку") and not resolve_item(" ".join(parts), version):
         parts.pop(0)
     target = " ".join(parts)
     item = resolve_item(target, version)
-    if not raw_count and operation == "give" and (item == "planks" or item.endswith("_planks")):
+    if raw_count is None and operation == "give" and (item == "planks" or item.endswith("_planks")):
         count = 4
     if item == "coal" and operation == "mine":
         item = "coal_ore"

@@ -48,12 +48,13 @@ def _token():
 
 
 class ControlServer:
-    def __init__(self, config, events, cap, status, *, minecraft=None):
+    def __init__(self, config, events, cap, status, *, minecraft=None, companion=None):
         self.config = config
         self.events = events          # очередь главного цикла
         self.cap = cap                # микрофон — для индикатора уровня
         self.status = status          # функция -> dict
         self.minecraft = minecraft
+        self.companion = companion
         self.stop_requested = threading.Event()
         self.token = _token()
         self.port = int((config.get("control") or {}).get("port", 8770))
@@ -126,8 +127,9 @@ class ControlServer:
                     from shelter_core import scenario_api
                     self._send(200, scenario_api.snapshot(owner.config))
                 elif self.path == "/api/personas":
-                    from shelter_core import personas
+                    from shelter_core import avatar_catalog, personas
                     self._send(200, {"active": personas.active()["id"],
+                                     "catalog": avatar_catalog.listing(),
                                      "personas": [personas.public(p) for p in personas.all_personas()]})
                 else:
                     self._send(404, {"error": "нет такого адреса"})
@@ -181,12 +183,30 @@ class ControlServer:
                     try:
                         if op == "code":
                             self._send(200, companion_devices.pairing_code())
+                        elif op == "phone-code":
+                            from shelter_core import companion_pairing
+                            self._send(200, companion_pairing.offer(owner.companion, data.get("https")))
                         elif op == "revoke":
                             companion_devices.revoke(str(data.get("id") or ""))
                             self._send(200, {"ok": True})
                         else:
                             self._send(200, {"devices": companion_devices.devices()})
                     except ValueError as error:
+                        self._send(400, {"error": str(error)})
+                    return
+                if self.path == "/api/persona/download":
+                    from shelter_core import avatar_catalog
+                    try:
+                        self._send(200, avatar_catalog.install(str(data.get("id") or "")))
+                    except (OSError, ValueError) as error:
+                        self._send(400, {"error": str(error)})
+                    return
+                if self.path == "/api/avatar/generate":
+                    import wave
+                    from shelter_core import avatar_generation
+                    try:
+                        self._send(200, avatar_generation.generate(data, owner.config))
+                    except (OSError, EOFError, ValueError, RuntimeError, wave.Error) as error:
                         self._send(400, {"error": str(error)})
                     return
                 if self.path in ("/api/persona/export", "/api/persona/import"):
@@ -208,14 +228,14 @@ class ControlServer:
                         path = str(data.get("path") or "")
                         if self.path.endswith("/attach"):
                             model = import_avatars.attach_builtin(str(data.get("id") or ""), path)
-                            core_main.switch_persona(owner.config, model["id"])
+                            core_main.switch_persona(owner.config, model["id"], manual=True)
                             result = {"active": model["id"]}
                         else:
                             result = persona_migration.restore(path, data.get("include_voice") is True)
                             active = personas.active()["id"]
                             replacement = result["restored"].get(active)
                             if replacement and personas.active().get("avatar", {}).get("type") == "hud":
-                                core_main.switch_persona(owner.config, replacement)
+                                core_main.switch_persona(owner.config, replacement, manual=True)
                         self._send(200, result)
                     except (OSError, ValueError, TypeError, KeyError) as error:
                         self._send(400, {"error": str(error)})
@@ -290,6 +310,13 @@ class ControlServer:
                 if self.path == "/api/connections/test":
                     from shelter_core import connections_api
                     self._send(200, connections_api.test(data, owner.config))
+                    return
+                if self.path == "/api/personal":
+                    from shelter_core import personal_services
+                    try:
+                        self._send(200, personal_services.dispatch(owner.config, data))
+                    except (ValueError, RuntimeError) as error:
+                        self._send(400, {"error": str(error)})
                     return
                 if self.path == "/api/telegram/account":
                     from shelter_core import telegram_drafts
@@ -369,19 +396,8 @@ class ControlServer:
                                                            equipment=data.get("equipment"), factories=data.get("factories"),
                                                            target=data.get("target")))
                         elif data.get("op") == "status":
-                            from shelter_core import factorio_link
                             path = data.get("path")
-                            path = Path(path) if isinstance(path, str) and path else game_assist.path_for(owner.config)
-                            result = {"path": str(path), "state": None, "message": ""}
-                            try:
-                                if factorio_link.configured(owner.config):
-                                    result.update(state={**factorio_link.request(owner.config, "status"), "age": 0},
-                                                  path="127.0.0.1 · RCON")
-                                else:
-                                    result["state"] = game_assist.snapshot(path)
-                            except ValueError as error:
-                                result["message"] = str(error)
-                            self._send(200, result)
+                            self._send(200, game_assist.factorio_status(owner.config, Path(path) if isinstance(path, str) and path else None))
                         elif data.get("op") == "companion":
                             from shelter_core import factorio_companion
                             self._send(200, factorio_companion.action(owner.config, data.get("action"), text=data.get("text", ""),
@@ -471,6 +487,10 @@ class ControlServer:
                     from shelter_core.avatar import AVATAR
                     AVATAR.finish_motion(str(data.get("motion_id") or ""))
                     self._send(200, {"ok": True})
+                elif self.path == "/api/avatar/interact":
+                    from shelter_core.avatar import AVATAR
+                    AVATAR.touch(str(data.get("persona_id") or ""))
+                    self._send(200, {"ok": True})
                 elif self.path == "/api/avatar/options":
                     from shelter_core.avatar import AVATAR
                     try:
@@ -505,19 +525,19 @@ class ControlServer:
                     from shelter_core import main as core_main
                     try:
                         if self.path == "/api/persona":
-                            reply = core_main.switch_persona(owner.config, str(data.get("id") or ""))
+                            reply = core_main.switch_persona(owner.config, str(data.get("id") or ""), manual=True)
                             if data.get("say", True):
                                 owner.events.put(("preview", reply))
                             self._send(200, {"ok": True, "active": personas.active()["id"]})
                         elif self.path == "/api/persona/save":
                             saved = personas.save(data.get("persona") or {})
                             if saved["id"] == personas.active()["id"]:
-                                core_main.switch_persona(owner.config, saved["id"])
+                                core_main.switch_persona(owner.config, saved["id"], manual=True)
                             self._send(200, {"ok": True, "persona": personas.public(saved)})
                         else:
                             personas.delete(str(data.get("id") or ""))
                             if personas.active_id() == personas.DEFAULT_ID and personas.active()["id"] != personas.DEFAULT_ID:
-                                core_main.switch_persona(owner.config, personas.DEFAULT_ID)
+                                core_main.switch_persona(owner.config, personas.DEFAULT_ID, manual=True)
                             self._send(200, {"ok": True})
                     except Exception as error:
                         self._send(400, {"error": str(error)})

@@ -3,7 +3,7 @@
 
   // Сопряжённые устройства: одноразовый код, список, отзыв доступа.
   import { onMount } from "svelte";
-  import { KeyRound, Smartphone, Send, Ban } from "@lucide/svelte";
+  import { KeyRound, QrCode, Smartphone, Send, Ban } from "@lucide/svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { app, toast, toastError } from "../lib/store.svelte";
   import { ask } from "../lib/dialog.svelte";
@@ -11,7 +11,15 @@
   let { kind = "phone" }: { kind?: "phone" | "telegram" } = $props();
   type Device = { id: string; name: string; kind: string; revoked: boolean; created: number; last_seen: number };
   let list = $state<Device[]>([]);
-  let code = $state<{ code: string; until: number } | null>(null);
+  type Endpoint = { endpoint: string; adapter: string; qrImage: string };
+  type PairCode = { code: string; expires: number; endpoints?: Endpoint[] };
+  let code = $state<(PairCode & { until: number }) | null>(null);
+  let picked = $state("");
+  let secureEndpoint = $state("");
+  let busy = $state(false);
+  let pairError = $state("");
+  let noEndpoint = $state<"" | "loopback" | "no-lan">("");
+  const endpoint = $derived(code?.endpoints?.find((item) => item.endpoint === picked) ?? code?.endpoints?.[0]);
   let now = $state(Date.now());
 
   async function load() {
@@ -25,10 +33,22 @@
     return () => clearInterval(t);
   });
   async function newCode() {
+    if (busy) return;
+    busy = true;
+    pairError = "";
+    noEndpoint = "";
+    code = null;
     try {
-      const r = await invoke<{ code: string; expires: number }>("core_post", { path: "/api/companion", body: { op: "code" } });
-      code = { code: r.code, until: Date.now() + r.expires * 1000 };
-    } catch (e) { toastError(e); }
+      const body = kind === "phone" ? { op: "phone-code", https: secureEndpoint.trim() } : { op: "code" };
+      const r = await invoke<PairCode | { reason: "loopback" | "no-lan" }>("core_post", { path: "/api/companion", body });
+      if ("reason" in r) noEndpoint = r.reason;
+      else {
+        code = { ...r, until: Date.now() + r.expires * 1000 };
+        picked = r.endpoints?.[0]?.endpoint ?? "";
+      }
+      await load();
+    } catch (e) { pairError = String(e); }
+    finally { busy = false; }
   }
   async function revoke(d: Device) {
     if ((await ask({ title: "Отозвать доступ?", text: `«${d.name}» больше не сможет ничего выполнять. Вернуть — только новым сопряжением.`, ok: "Отозвать", danger: true })) !== "ok") return;
@@ -42,13 +62,49 @@
 {#if !app.status}
   <p class="dim">{uiText("Включите Джарвиса, чтобы подключать устройства.")}</p>
 {:else}
+  {#if kind === "phone"}
+    <p>{uiText("На телефоне откройте Shelter → ПК → Подключить по QR → Сканировать QR с ПК. Телефон и ПК должны быть в одной домашней сети. ПК можно подключить к роутеру кабелем.")}</p>
+    <details class="advanced">
+      <summary>{uiText("Использовать настроенный HTTPS-адрес")}</summary>
+      <label>{uiText("HTTPS-адрес пульта")}<input type="url" autocomplete="off" placeholder="https://jarvis.example.com" bind:value={secureEndpoint} /></label>
+      <p class="dim small">{uiText("Указывайте только HTTPS-адрес своего пульта. Код и ключ телефона будут переданы на этот адрес.")}</p>
+    </details>
+  {/if}
+  {#if pairError}<p class="notice bad" role="alert">{uiText(pairError)}</p>{/if}
+  {#if noEndpoint}
+    <p class="notice warn" role="status">{uiText(noEndpoint === "loopback"
+      ? "Пульт доступен только на ПК. Выберите «Из домашней сети» выше и примените настройки."
+      : "У ПК нет доступного адреса домашней сети. Проверьте подключение к роутеру или укажите HTTPS-адрес.")}</p>
+  {/if}
   <div class="pair">
-    <button class="btn" onclick={newCode}><KeyRound size={14} />{uiText(" Получить код")}</button>
+    <button class="btn" class:primary={kind === "phone"} disabled={busy} onclick={newCode}>
+      {#if kind === "phone"}<QrCode size={16} />{uiText("Показать QR и код")}{:else}<KeyRound size={14} />{uiText(" Получить код")}{/if}
+    </button>
     {#if code && code.until > now}
       <span class="code mono" aria-label={uiText("Код сопряжения")}>{uiText(code.code.slice(0, 3))} {uiText(code.code.slice(3))}</span>
       <span class="dim small">{uiText("ещё ")}{uiText(Math.ceil((code.until - now) / 1000))}{uiText(" с · ")}{uiText(kind === "telegram" ? "отправьте боту «/start " + code.code + "»" : "введите на телефоне")}</span>
     {/if}
   </div>
+  {#if kind === "phone" && code && code.until > now}
+    {#if endpoint}
+      {#if (code.endpoints?.length ?? 0) > 1}
+        <label class="endpoint">{uiText("Адрес для подключения")}
+          <select bind:value={picked}>
+            {#each code.endpoints ?? [] as option (option.endpoint)}
+              <option value={option.endpoint}>{option.adapter} · {option.endpoint}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+      {#if endpoint.qrImage}
+        <img class="pair-qr" src={endpoint.qrImage} alt={uiText("QR-код для сопряжения Android с этим компьютером")} />
+      {:else}
+        <p class="notice warn">{uiText("Генератор QR недоступен. Используйте адрес и ручной код.")}</p>
+      {/if}
+      <p class="dim small">{uiText("Для ручного подключения:")} <span class="mono">{endpoint.endpoint}</span></p>
+      <p class="dim small">{uiText("Не подключается? Проверьте общую сеть, гостевой режим Wi-Fi и разрешение для пульта в брандмауэре Windows.")}</p>
+    {/if}
+  {/if}
   <ul>
     {#each mine as d (d.id)}
       <li class:revoked={d.revoked}>
@@ -64,6 +120,11 @@
 {/if}
 
 <style>
+  .pair-qr { display: block; width: min(212px, 100%); height: auto; margin: 10px 0; image-rendering: pixelated; }
+  .endpoint, .advanced label { display: grid; gap: 5px; max-width: 520px; }
+  .advanced { margin: 10px 0; }
+  .advanced summary { cursor: pointer; color: var(--text-2); }
+  .advanced label { margin-top: 8px; }
   .pair { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 6px 0 10px; }
   .code { font-size: 24px; font-weight: 700; letter-spacing: 0.12em; color: var(--accent-2); }
   ul { list-style: none; padding: 0; margin: 0; }

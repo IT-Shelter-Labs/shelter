@@ -7,7 +7,7 @@ import time
 ALIASES = {"remember": "memory", "remember_project": "memory", "forget": "memory", "nowplaying": "media",
            "remind": "timer", "timers": "timer", "cancel": "timer", "briefing": "timer",
            "clipboard": "pc", "type": "pc", "textops": "pc", "desktop": "pc", "browser_episode": "media",
-           "discord": "pc"}
+           "discord": "pc", "minecraft_pickaxe_offer": "pc"}
 TOOLS = {"app", "pc", "weather", "search", "timer", "memory", "media", "screen", "obs", "home", "mcp"}
 
 

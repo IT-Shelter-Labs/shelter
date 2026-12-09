@@ -129,6 +129,76 @@ class Personas(unittest.TestCase):
         self.assertTrue(shown and shown[0]["model"].endswith("anime.vrm"))
         personas.switch(copy.deepcopy(cfg), "jarvis")
 
+    def test_return_from_avatar_shows_hud_before_voice_preparation(self):
+        from shelter_core import actions, main, voice
+        from shelter_core.avatar import AVATAR
+        cfg = config()
+        personas.apply(cfg)
+        personas.switch(cfg, "anime")
+        order = []
+        with patch("shelter_core.gaming.busy", return_value=False), \
+                patch.object(actions, "overlay_alive", return_value=True), \
+                patch.object(main, "persona_runtime"), patch.object(voice, "ENGINE", "piper"), \
+                patch.object(main, "run_action", side_effect=lambda action: order.append(action["type"])), \
+                patch.object(voice, "prepare", side_effect=lambda _texts: order.append("prepare")):
+            AVATAR.configure(cfg)
+            main.switch_persona(cfg, "jarvis")
+        self.assertEqual(order[:2], ["overlay", "prepare"])
+
+
+class AvatarInteraction(unittest.TestCase):
+    def test_manual_selection_expires_without_starting_a_dialogue(self):
+        from shelter_core import actions, main, voice
+        from shelter_core.avatar import AvatarController
+        cfg = {"ui": {"mode": "avatar"}, "persona": {"id": "mita"}}
+        avatar = AvatarController()
+        with patch("shelter_core.avatar.AVATAR", avatar), patch("shelter_core.gaming.busy", return_value=False), \
+                patch("shelter_core.avatar.time.monotonic", return_value=100) as clock, \
+                patch.object(main, "LISTENING"), patch.object(voice, "prepare"), \
+                patch.object(actions, "close_hud"), patch.object(main, "persona_runtime"), \
+                patch.object(personas, "switch", return_value=cfg["persona"]), patch.object(personas, "public", return_value=cfg["persona"]):
+            main.LISTENING.is_set.return_value = False
+            main.switch_persona(cfg, "mita", manual=True)
+            self.assertTrue(avatar._visible)
+            clock.return_value = 104
+            avatar.touch("mita")
+            clock.return_value = 109
+            avatar.tick(cfg)
+            self.assertTrue(avatar._visible)
+            clock.return_value = 113
+            avatar.tick(cfg)
+            self.assertFalse(avatar._visible)
+            main.switch_persona(cfg, "mita")
+            clock.return_value = 130
+            avatar.tick(cfg)
+            self.assertTrue(avatar._visible)
+
+    def test_held_character_stays_visible_then_hides_after_inactivity(self):
+        from shelter_core.avatar import AvatarController
+        cfg = {"ui": {"mode": "avatar"}, "persona": {"id": "anime"}}
+        avatar = AvatarController()
+        with patch("shelter_core.gaming.busy", return_value=False), \
+                patch("shelter_core.avatar.time.monotonic", return_value=100) as clock, \
+                patch.object(avatar, "_publish") as publish:
+            avatar.configure(cfg)
+            avatar.start()
+            avatar.touch("anime")
+            avatar.hide()
+            publish.assert_called_once_with("show")
+            clock.return_value = 106
+            avatar.tick(cfg)
+            avatar.touch("anime")
+            clock.return_value = 112
+            avatar.finish_motion("unrelated-motion")
+            avatar.tick(cfg)
+            publish.assert_called_once_with("show")
+            avatar.touch("old-persona")
+            clock.return_value = 115
+            avatar.tick(cfg)
+            publish.assert_called_with("hide")
+            avatar.touch("anime")
+            self.assertFalse(avatar._visible)
+
 
 if __name__ == "__main__":
     unittest.main()

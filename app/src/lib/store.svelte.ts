@@ -1,6 +1,8 @@
 // Общее состояние окна: ядро, лента разговора, настройки, уведомления.
 import { api, on, errorText, type CoreState, type CoreStatus, type FeedEvent, type AssistantSnapshot } from "./api";
 import { goBack } from "./navigation";
+import { createSettingsSave } from "./settingsSave";
+import { poll } from "./poll";
 import { setLanguage } from "./i18n.svelte";
 
 export const app = $state({
@@ -12,6 +14,8 @@ export const app = $state({
   feed: [] as FeedEvent[],
   assistant: null as AssistantSnapshot | null,
   contextOpen: false,
+  setupWizard: false,
+  setupDeferred: false,
   defaults: {} as Record<string, any>,
   user: {} as Record<string, any>,
   dirty: false, // настройки сохранены, но ядро ещё работает со старыми
@@ -46,7 +50,6 @@ export function get<T = any>(path: string, fallback?: T): T {
   return (base !== undefined ? base : fallback) as T;
 }
 
-let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let saveChain: Promise<void> = Promise.resolve();
 function persist() {
   const snapshot = $state.snapshot(app.user);
@@ -57,7 +60,7 @@ function persist() {
 // Что окно применяет само (оформление), что ядро перечитывает на ходу, что требует перезапуска.
 const APP_ONLY = ["ui.language", "ui.theme", "ui.glass", "ui.accent", "ui.motion", "ui.text_scale", "ui.home", "ui.nav", "ui.nav_collapsed"];
 const LIVE = ["ui.", "plugins.", "gaming.", "factorio.", "confirm.", "discord.", "obs.", "location.", "search.", "wake.earcon", "wake.duck",
-  "wake.close_after_action", "tts.reply_sentences", "tts.pronunciations", "llm.tools", "llm.system", "llm.action_plans"];
+  "wake.close_after_action", "wake.hotkey_once", "tts.reply_sentences", "tts.pronunciations", "llm.tools", "llm.system", "llm.action_plans"];
 const RESTART_REASONS: [string, string][] = [
   ["audio.", "микрофон и звук"], ["asr.", "распознавание речи"], ["wake.", "слово-обращение и слушание"],
   ["tts.", "голос озвучки"], ["llm.", "нейросеть"], ["integrations.", "подключения MCP"], ["smarthome.", "умный дом"],
@@ -65,6 +68,7 @@ const RESTART_REASONS: [string, string][] = [
 ];
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
 let themeHook: (() => void) | undefined;
+const settingsSave = createSettingsSave(persist, () => { if (app.core?.running) applyLive(); }, toastError);
 export function onThemeChange(hook: (() => void) | undefined) { themeHook = hook; }
 
 /** Изменить настройку. Сохраняется сразу; применяется сразу, если это возможно без перезапуска. */
@@ -85,10 +89,7 @@ export function set(path: string, value: unknown, apply = true) {
     const reason = RESTART_REASONS.find(([p]) => path.startsWith(p))?.[1] ?? "основные настройки";
     if (!app.dirtyReasons.includes(reason)) app.dirtyReasons.push(reason);
   }
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    persist().then(() => { if (apply && live && app.core?.running) applyLive(); }).catch(toastError);
-  }, 250);
+  settingsSave.schedule(apply && live);
 }
 
 /** Ядро перечитывает безопасные разделы без перезапуска — «применено». */
@@ -107,13 +108,12 @@ function applyLive() {
 }
 
 export async function saveNow() {
-  clearTimeout(saveTimer);
-  await persist();
+  await settingsSave.flush();
 }
 
 /** Применить сохранённые настройки: ядро перезапускается (~10 с). */
 export async function applySettings() {
-  await saveNow();
+  await settingsSave.flush(false);
   if (app.core?.running) {
     await api.coreRestart();
     toast("Применяю настройки — Джарвис перезапускается", "info");
@@ -146,7 +146,7 @@ export async function back() {
 
 // ------------------------------------------------------------- запуск
 
-let statusTimer: ReturnType<typeof setInterval> | undefined;
+let stopStatusPolling: (() => void) | undefined;
 let refreshing = false;
 let eventError = "";
 
@@ -167,12 +167,20 @@ export async function init() {
   if (app.user._secret_error) toast(String(app.user._secret_error), "error");
   app.core = await api.coreState();
   // Polling must work even when an optional event subscription fails.
-  statusTimer = setInterval(refreshStatus, 1500);
+  stopPolling();
   await refreshStatus();
+  stopStatusPolling = poll(refreshStatus, 1500, false);
   const subscriptions = await Promise.allSettled([
   on<CoreState>("core:state", (state) => (app.core = state)),
-  on<boolean>("core:connected", (c) => (app.connected = c)),
+  on<boolean>("core:connected", (c) => {
+    app.connected = c;
+    if (c) void refreshStatus();
+  }),
   on<FeedEvent>("core:event", (event) => {
+    if (event.kind === "voice_status") {
+      void refreshStatus();
+      return;
+    }
     // Голосом поменяли вид окна («работай без окна») — ядро уже сохранило, показываем.
     const changed = (event as any).kind === "settings" ? (event as any).ui : null;
     if (changed && typeof changed === "object") {
@@ -197,8 +205,7 @@ export async function init() {
 }
 
 export async function refreshStatus() {
-  // Окно свёрнуто в трей — не опрашивать ядро зря (события всё равно приходят).
-  if (refreshing || (document.visibilityState !== "visible" && app.status)) return;
+  if (refreshing) return;
   refreshing = true;
   try {
     app.core = await api.coreState();
@@ -213,5 +220,6 @@ export async function refreshStatus() {
 }
 
 export function stopPolling() {
-  clearInterval(statusTimer);
+  stopStatusPolling?.();
+  stopStatusPolling = undefined;
 }

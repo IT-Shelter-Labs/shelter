@@ -99,6 +99,33 @@ class SpeechOutput(unittest.TestCase):
             self.assertEqual(next(voice.synthesize_chunks("Проверка", cache=False, require_clone=True))[0], 24000)
             self.assertEqual(clone.call_args.args[1], reference)
 
+    def test_automatic_voice_prefers_installed_qwen_and_respects_explicit_piper(self):
+        from shelter_core import neural, voice_assets
+
+        config = {"tts": {"clone": {"model": voice_assets.BASE}}}
+        with patch.object(neural, "_python", return_value="python"), \
+                patch.object(voice_assets, "cached", return_value="installed") as cached:
+            self.assertEqual(neural.effective_engine(config, "piper"), "piper")
+            cached.assert_not_called()
+            self.assertEqual(neural.effective_engine(config, "auto"), "clone")
+            cached.return_value = None
+            self.assertEqual(neural.effective_engine(config, "auto"), "piper")
+
+    def test_clone_readiness_is_published_before_any_speech(self):
+        import threading
+        from shelter_core import bus, neural
+        stop = threading.Event()
+        service = types.SimpleNamespace(CLONE_URL="", clone_health=lambda _timeout: {"ready": True})
+        states = []
+        with patch.object(neural, "_state", {"phase": "idle", "reason": ""}), \
+                patch.object(neural, "_stop", stop), patch.object(neural, "_python", return_value="python"), \
+                patch.object(neural, "_healthy", return_value=True), patch.object(neural, "loading", return_value=True), \
+                patch.object(neural, "start", return_value="http://127.0.0.1:8766"), \
+                patch.object(bus, "publish", side_effect=lambda _kind: states.append(neural.status()["phase"])) as publish:
+            neural.boot({"tts": {"clone": {"speaker": "test"}}}, service, stop.set)
+        self.assertEqual(states, ["checking", "loading", "ready"])
+        publish.assert_called_with("voice_status")
+
     def test_capabilities_are_local_and_obey_enabled_tools(self):
         from shelter_core import fastpath
         tool = Mock(side_effect=AssertionError("help must not execute actions"))

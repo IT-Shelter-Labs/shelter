@@ -218,8 +218,8 @@
         {#if available}
           <div class="actions">
             <button type="button" class="btn" disabled={inventoryBusy || selectedItem === snapshot.info.heldItem} onclick={() => inventoryAction("equip")}>{t("Взять в руку")}</button>
-            <label>{t("Количество")} <input class="qty" type="number" min="1" max={Math.min(16, available)} bind:value={quantity} /></label>
-            <button type="button" class="btn" disabled={inventoryBusy || !Number.isInteger(quantity) || (quantity ?? 0) < 1 || (quantity ?? 0) > Math.min(16, available)} onclick={() => inventoryAction("give")}>{t("Передать мне")}</button>
+            <label>{t("Количество")} <input class="qty" type="number" min="1" max={available} bind:value={quantity} /></label>
+            <button type="button" class="btn" disabled={inventoryBusy || !Number.isInteger(quantity) || (quantity ?? 0) < 1 || (quantity ?? 0) > available} onclick={() => inventoryAction("give")}>{t("Передать мне")}</button>
           </div>
         {/if}
       {:else}<p class="dim">{t("Инвентарь пуст.")}</p>{/if}

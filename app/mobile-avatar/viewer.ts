@@ -3,22 +3,36 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { VRMLoaderPlugin, VRMUtils, type VRM } from "@pixiv/three-vrm";
 import { VRMAnimationLoaderPlugin, VRMLookAtQuaternionProxy, createVRMAnimationClip } from "@pixiv/three-vrm-animation";
 import { RigMotion } from "../src/avatar/motion";
+import { AvatarPhysics } from "../src/avatar/physics";
+import { OpenAniPlayback } from "../src/avatar/openaniPlayback";
+import { openAniClip } from "../src/avatar/openani";
 import yuki from "../../personas/anime/appearance.vrm?url";
 import manju from "../../personas/manju/appearance.vrm?url";
 import gestures from "../public/animations/gestures.vrma?url";
 import locomotion from "../public/animations/locomotion.vrma?url";
+const openAniAssets = import.meta.glob<string>("../public/animations/openani-*.vrma", {
+  eager: true, import: "default", query: "?url",
+});
 
 type Phase = "idle" | "listening" | "thinking" | "speaking" | "walking";
 const links: Record<string, string> = { yuki, manju, imported: "/personal/avatar.vrm" };
 const params = new URLSearchParams(location.search);
 const choice = params.get("model") ?? "yuki";
 const portrait = params.get("frame") === "portrait" && choice !== "manju";
+const movable = params.get("move") === "true";
+const overlay = params.get("overlay") === "true";
+const fps = params.get("fps") === "20" ? 20 : 30;
+const physicsEnabled = params.get("physics") !== "false";
 const canvas = document.querySelector("canvas")!;
 const host = window as Window & {
   shelterReady?: boolean;
   shelterFailed?: boolean;
-  shelterPhase?: (phase: Phase) => void;
+  shelterPhase?: (phase: Phase, facing?: number) => void;
   shelterVisible?: (visible: boolean, motion: boolean) => void;
+  shelterWave?: (x?: number, y?: number) => void;
+  shelterDisplace?: (x: number, y: number) => void;
+  shelterHeart?: () => void;
+  shelterMotion?: (id: string) => void;
 };
 
 async function createViewer() {
@@ -41,6 +55,7 @@ async function createViewer() {
   actor.add(vrm.scene);
   scene.add(actor);
   const rig = new RigMotion(vrm.humanoid);
+  const physics = new AvatarPhysics(vrm.humanoid);
   rig.apply(0);
   vrm.update(0);
   const box = new THREE.Box3().setFromObject(vrm.scene);
@@ -69,10 +84,29 @@ async function createViewer() {
       if (name) clips.set(name, createVRMAnimationClip(motion, vrm));
     }
   }));
+  const generatedClips = new Map<string, Promise<import("@pixiv/three-vrm-animation").VRMAnimation>>();
   let action: THREE.AnimationAction | null = null;
+  let generated: OpenAniPlayback | null = null;
+  let motionVersion = 0;
+  function stopGenerated() {
+    motionVersion++;
+    generated?.dispose();
+    generated = null;
+  }
   let phase: Phase = "idle";
   let yaw = 0;
-  let drag: { id: number; x: number; travel: number } | null = null;
+  let facing = 0;
+  let drag: { id: number; x: number; y: number; travel: number } | null = null;
+  let shiftX = 0;
+  let shiftY = 0;
+  const placeActor = (interactive = false) => {
+    const horizontalRadius = Math.max(size.x, size.z) * .54;
+    const x = shiftX * Math.max(0, camera.right - horizontalRadius);
+    const y = shiftY * Math.max(0, camera.top - size.y * .54);
+    if (interactive && animate && physicsEnabled) physics.displace((x - actor.position.x) / size.y, (y - actor.position.y) / size.y);
+    actor.position.x = x;
+    actor.position.y = y;
+  };
   let visible = true;
   let animate = true;
   let timer = 0;
@@ -81,13 +115,19 @@ async function createViewer() {
   const face = vrm.expressionManager;
 
   const draw = (timestamp: number) => {
-    const dt = last ? Math.min((timestamp - last) / 1000, .1) : 0;
+    const dt = last ? Math.min((timestamp - last) / 1000, .1) : 1 / 30;
     last = timestamp;
     const now = timestamp / 1000;
-    if (!action?.isRunning()) rig.apply(animate ? now : 0, animate ? 0.7 : 0, phase, dt);
+    const moving = movable && (drag?.travel ?? 0) >= 5;
+    const activeMotion = animate && (!overlay || phase !== "idle" || action?.isRunning() || generated);
+    physics.restoreHead();
+    if (!action?.isRunning()) rig.apply(activeMotion ? now : 0, activeMotion ? 0.7 : 0, moving ? "walking" : phase, dt);
     else mixer.update(dt);
-    actor.rotation.y = yaw + (phase === "walking" && animate ? 0.35 : 0);
-    face?.setValue("blink", animate ? Math.max(0, 1 - Math.abs((now % 4.1) - 0.14) * 9) : 0);
+    if (generated && !generated.update(dt)) stopGenerated();
+    physics.update(dt);
+    actor.rotation.set(physics.pitch, yaw + (phase === "walking" && animate ? (overlay ? facing * .9 : .35) : 0),
+      physics.roll, "YXZ");
+    face?.setValue("blink", activeMotion ? Math.max(0, 1 - Math.abs((now % 4.1) - 0.14) * 9) : 0);
     face?.setValue("aa", phase === "speaking" && animate ? 0.13 + Math.abs(Math.sin(now * 14)) * 0.24 : 0);
     vrm.update(dt);
     renderer.render(scene, camera);
@@ -96,9 +136,14 @@ async function createViewer() {
     request = 0;
     if (!visible || document.hidden) { last = 0; return; }
     draw(timestamp);
-    if (animate) timer = window.setTimeout(schedule, phase === "idle" && !action?.isRunning() ? 95 : 40);
+    const idle = phase === "idle" && !action?.isRunning() && !generated;
+    if (animate && (!overlay || !idle || physics.active)) {
+      timer = window.setTimeout(schedule, idle && !physics.active ? 95 : Math.max(0, 1000 / fps - 16));
+    }
+    else last = 0;
   };
   function schedule() {
+    clearTimeout(timer);
     if (!request && visible && !document.hidden) request = requestAnimationFrame(tick);
   }
   const pause = () => {
@@ -110,56 +155,106 @@ async function createViewer() {
   const selectClip = (matcher: RegExp, loop: boolean) => {
     const clip = [...clips.entries()].find(([name]) => matcher.test(name))?.[1];
     if (!clip || !animate) return;
+    stopGenerated();
     action?.stop();
     action = mixer.clipAction(clip).reset().setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
     action.play();
   };
-  host.shelterPhase = (value) => {
-    if (phase === value) return;
+  host.shelterPhase = (value, direction = 0) => {
+    if (phase === value && facing === direction) return;
+    facing = direction;
+    if (phase === value) { schedule(); return; }
     phase = value;
+    stopGenerated();
     action?.stop();
     action = null;
     if (value === "walking") selectClip(/walk/, true);
     else if (value === "listening") selectClip(/wave|greet/, false);
     schedule();
   };
+  host.shelterWave = (x, y) => {
+    if (!animate) return;
+    if (!physicsEnabled || x === undefined || y === undefined ||
+        !physics.tapHead(x, y, camera, canvas.clientWidth, canvas.clientHeight, size.y)) selectClip(/wave/, false);
+    schedule();
+  };
+  host.shelterDisplace = (x, y) => {
+    if (!animate || !visible || !physicsEnabled) return;
+    // The overlay window is taller than the projected model by the camera's framing margin.
+    const ratio = (camera.top - camera.bottom) / size.y;
+    physics.displace(x * ratio, -y * ratio);
+    schedule();
+  };
+  host.shelterMotion = (id) => {
+    stopGenerated();
+    const name = openAniClip(id);
+    if (!name || !animate) return;
+    const version = motionVersion;
+    if (!generatedClips.has(name)) {
+      const url = openAniAssets[`../public/animations/openani-${name}.vrma`];
+      generatedClips.set(name, animationLoader.loadAsync(url).then(model => model.userData.vrmAnimations[0])
+        .catch(error => { generatedClips.delete(name); throw error; }));
+    }
+    void generatedClips.get(name)!.then(clip => {
+      if (motionVersion !== version || !visible || !animate) return;
+      action?.stop();
+      action = null;
+      generated = new OpenAniPlayback(clip, vrm, name);
+      schedule();
+    }).catch(error => console.warn("OpenANI-1 motion failed", error));
+  };
+  host.shelterHeart = () => host.shelterMotion?.("heart");
   host.shelterVisible = (value, motion) => {
     visible = value;
     animate = motion;
-    if (!motion) action?.stop();
+    if (!motion) { action?.stop(); stopGenerated(); }
+    if (!value || !motion) physics.reset();
     pause();
     schedule();
   };
   const resize = () => {
     const width = Math.max(1, canvas.clientWidth);
     const height = Math.max(1, canvas.clientHeight);
-    const ratio = Math.min(devicePixelRatio, 1.8, 680 / Math.max(width, height));
+    const ratio = Math.min(devicePixelRatio, overlay ? 1.6 : 1.8, (overlay ? 400 : 680) / Math.max(width, height));
     renderer.setPixelRatio(ratio);
     renderer.setSize(width, height, false);
-    const view = portrait ? size.y * .34 : Math.max(size.y * .57, size.x * .58 * height / width);
+    const horizontal = movable ? Math.max(size.x, size.z) * .78 : size.x * .58;
+    const view = portrait ? size.y * .34 : Math.max(size.y * (movable ? .78 : .57), horizontal * height / width);
     camera.left = -view * width / height;
     camera.right = -camera.left;
     camera.top = view;
     camera.bottom = -view;
     camera.updateProjectionMatrix();
+    placeActor();
     schedule();
   };
   canvas.addEventListener("pointerdown", (event) => {
     canvas.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, x: event.clientX, travel: 0 };
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, travel: 0 };
   });
   canvas.addEventListener("pointermove", (event) => {
     if (drag?.id !== event.pointerId) return;
-    const delta = event.clientX - drag.x;
-    yaw += delta * .012;
-    drag.travel += Math.abs(delta);
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (movable) {
+      const maxX = camera.right - Math.max(size.x, size.z) * .54;
+      const maxY = camera.top - size.y * .54;
+      if (maxX > 0) shiftX = THREE.MathUtils.clamp(shiftX + dx * (2 * camera.right / canvas.clientWidth) / maxX, -1, 1);
+      if (maxY > 0) shiftY = THREE.MathUtils.clamp(shiftY - dy * (2 * camera.top / canvas.clientHeight) / maxY, -1, 1);
+      placeActor(true);
+    } else yaw += dx * .012;
+    drag.travel += Math.hypot(dx, dy);
     drag.x = event.clientX;
+    drag.y = event.clientY;
     schedule();
   });
   canvas.addEventListener("pointerup", (event) => {
-    if (drag?.id === event.pointerId && drag.travel < 5) { selectClip(/wave/, false); schedule(); }
+    if (drag?.id === event.pointerId && drag.travel < 5) {
+      const bounds = canvas.getBoundingClientRect();
+      host.shelterWave?.((event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height);
+    }
   });
-  canvas.addEventListener("lostpointercapture", () => { drag = null; });
+  canvas.addEventListener("lostpointercapture", () => { drag = null; schedule(); });
   canvas.addEventListener("webglcontextlost", () => { pause(); host.shelterFailed = true; });
   document.addEventListener("visibilitychange", () => { pause(); schedule(); });
   new ResizeObserver(resize).observe(canvas);

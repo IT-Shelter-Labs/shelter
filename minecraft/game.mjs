@@ -1,4 +1,5 @@
 export const MAX_COUNT = 16;
+export const TRANSFERS = new Set(['give', 'give_stock', 'deliver']);
 const MOD_ITEM = /^[a-z0-9][a-z0-9_.-]{0,31}:[a-z0-9][a-z0-9_./-]{0,63}$/;
 
 export function command(data, nested = false) {
@@ -20,7 +21,7 @@ export function command(data, nested = false) {
   }
   if (['mine', 'craft', 'obtain', 'give', 'give_stock', 'deliver', 'equip', 'build'].includes(data.op) && typeof data.item === 'string' &&
       (/^[a-z0-9_]{1,48}$/.test(data.item) || MOD_ITEM.test(data.item)) &&
-      Number.isInteger(data.count) && data.count >= 1 && data.count <= MAX_COUNT &&
+      Number.isSafeInteger(data.count) && data.count >= 1 && (TRANSFERS.has(data.op) || data.count <= MAX_COUNT) &&
       !(data.op === 'mine' && data.item === 'bedrock')) {
     if (data.op === 'build') {
       if (!['line', 'wall', 'floor'].includes(data.shape)) throw Error('bad_command');
@@ -67,7 +68,9 @@ export class Jobs {
     const job = { id, op, request, reason: '' };
     this.active = job;
     const check = () => { if (job.reason || this.active !== job) throw Error(job.reason || 'stopped'); };
-    if (timeout > 0) job.timer = setTimeout(() => this.stop('timeout'), timeout);
+    if (timeout > 0) job.timer = setTimeout(() => {
+      if (this.active === job) this.stop('timeout');
+    }, timeout);
     job.done = Promise.resolve().then(() => { check(); return func(check); }).then(
       result => { check(); return ['done', result]; }
     ).catch(error => [job.reason || 'failed', error instanceof Error ? error.message : 'failed']).then(([state, result]) => {
@@ -110,6 +113,7 @@ export class Jobs {
     const job = this.active;
     if (!job || job.reason) return false;
     job.reason = reason;
+    clearTimeout(job.timer);
     this.halt();
     return true;
   }

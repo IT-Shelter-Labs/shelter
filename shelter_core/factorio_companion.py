@@ -30,13 +30,19 @@ def _call(config, route, payload=None):
     )
     try:
         with opener.open(request, timeout=6) as response:
-            result = json.loads(response.read(2_000_000))
+            body = response.read(2_000_001)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             raise ValueError("Factorio AI Companion отклонил токен.") from None
         raise ValueError(f"Factorio AI Companion отклонил запрос (код {error.code}).") from None
     except (OSError, ValueError):
         raise ValueError("Factorio AI Companion не отвечает на этом компьютере.") from None
+    if len(body) > 2_000_000:
+        raise ValueError("Ответ Factorio AI Companion слишком большой.")
+    try:
+        result = json.loads(body)
+    except (UnicodeError, ValueError) as error:
+        raise ValueError("Factorio AI Companion вернул нечитаемые данные.") from error
     if not isinstance(result, dict):
         raise ValueError("Factorio AI Companion вернул неверные данные.")
     if result.get("success") is False or result.get("error"):
@@ -48,33 +54,62 @@ def _state(config):
     data = _call(config, "/api/state")
     if data.get("version") != VERSION:
         raise ValueError(f"Для панели Shelter нужна версия Factorio AI Companion {VERSION}.")
-    return data["game"], data["agent"]
+    game, agent = data.get("game"), data.get("agent")
+    if not isinstance(game, dict) or not isinstance(agent, dict):
+        raise ValueError("Factorio AI Companion не прислал состояние игры и агента.")
+    return game, agent
+
+
+def _roster(game):
+    snapshot = game.get("snapshot")
+    if snapshot is None:
+        return []
+    if not isinstance(snapshot, dict):
+        raise ValueError("Factorio AI Companion вернул неверный снимок игры.")
+    companions = snapshot.get("companions")
+    if companions is None:
+        return []
+    if not isinstance(companions, list) or len(companions) > 10_000:
+        raise ValueError("Factorio AI Companion вернул неверный список напарников.")
+    roster, seen = [], set()
+    for item in companions:
+        if (not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0
+                or item["id"] in seen or not isinstance(item.get("name"), str)):
+            raise ValueError("Factorio AI Companion вернул неверного напарника.")
+        seen.add(item["id"])
+        queues = item.get("queues")
+        queues = queues if isinstance(queues, dict) else {}
+        roster.append({"id": item["id"], "name": item["name"],
+                       "jobs": [name for name, job in queues.items() if isinstance(job, dict) and job.get("active")]})
+    return roster
 
 
 def action(config, operation, *, text="", companion_id=None, request_id="", count=None):
     if not isinstance(operation, str):
         raise ValueError("Укажите действие напарника Factorio.")
     game, agent = _state(config)
-    snapshot = game.get("snapshot") or {}
-    roster = [{"id": item["id"], "name": item["name"],
-               "jobs": [name for name, job in (item.get("queues") or {}).items() if job.get("active")]}
-              for item in (snapshot.get("companions") or [])[:100] if type(item.get("id")) is int and isinstance(item.get("name"), str)]
+    roster = _roster(game)
+    account = agent.get("account")
+    authenticated = isinstance(account, dict) and account.get("type") == "chatgpt"
     if operation == "status":
-        messages = agent.get("messages") or []
-        job = next((message for message in reversed(messages) if request_id and message.get("id") == request_id), None)
-        return {"connected": bool(game.get("connected")), "enabled": bool(agent.get("enabled")),
-                "busy": bool(agent.get("busy")), "queued": int(agent.get("queued") or 0), "companions": roster,
-                "authenticated": (agent.get("account") or {}).get("type") == "chatgpt",
+        messages = agent.get("messages")
+        messages = messages if isinstance(messages, list) else []
+        job = next((message for message in reversed(messages)
+                    if request_id and isinstance(message, dict) and message.get("id") == request_id), None)
+        queued = agent.get("queued")
+        return {"connected": game.get("connected") is True, "enabled": bool(agent.get("enabled")),
+                "busy": bool(agent.get("busy")), "queued": queued if type(queued) is int and queued >= 0 else 0,
+                "companions": roster[:100], "authenticated": authenticated,
                 "job": str(job.get("status", "")) if job else ""}
     if operation == "pause":
         _call(config, "/api/agent/pause", {})
         return {"ok": True}
     if operation == "resume":
-        if (agent.get("account") or {}).get("type") != "chatgpt":
+        if not authenticated:
             raise ValueError("Войдите в ChatGPT в панели Factorio AI Companion.")
         _call(config, "/api/agent/resume", {})
         return {"ok": True}
-    if not game.get("connected"):
+    if game.get("connected") is not True:
         raise ValueError("Factorio AI Companion ещё не видит ваш игровой мир.")
     if operation == "spawn":
         if not isinstance(text, str) or len(text.strip()) > 60:

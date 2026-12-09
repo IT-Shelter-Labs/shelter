@@ -86,12 +86,45 @@ def snapshot(path):
             "job": {key: job[key] for key in ("recipe", "state", "done", "total")} if job else None}
 
 
+def factorio_status(config, path=None):
+    """Return a clearly labelled read-only snapshot if the live bridge fails."""
+    path = path if path is not None else path_for(config)
+    result = {"path": str(path), "state": None, "message": "", "source": "snapshot"}
+    if factorio_link.configured(config):
+        try:
+            live = factorio_link.request(config, "status")
+        except ValueError as error:
+            result["message"] = str(error)
+        else:
+            return {"path": "127.0.0.1 · RCON", "state": {**live, "age": 0}, "message": "", "source": "rcon"}
+    try:
+        data = snapshot(path)
+    except ValueError as error:
+        result["message"] = result["message"] or str(error)
+        return result
+    if result["message"]:
+        player = (config.get("factorio") or {}).get("player")
+        if not isinstance(player, str) or player.casefold() != data["player"].casefold():
+            return result
+        result["message"] = f"{result['message']} Показан локальный снимок, не состояние сервера."
+    result["state"] = data
+    return result
+
+
+def factorio_stop_message(result):
+    if result.get("stopped") is True:
+        return "Запуск новых рецептов остановлен. Уже поставленный в очередь рецепт может закончиться."
+    if "stopped" not in result and (result.get("job") or {}).get("state") == "stopped":
+        return "Активной задачи сейчас нет; мод не сообщает, когда завершилась остановка."
+    return "Активной задачи производства нет."
+
+
 def factorio_reply(question, config):
     body = re.sub(FACTORIO, "", question, flags=re.I).strip(" ,:")
     body = re.sub(r"\s+в$", "", body, flags=re.I)
     if re.fullmatch(r"(?:стоп|останови (?:задачу|производство))", body, re.I):
         state = factorio_link.request(config, "stop")
-        return "Запуск новых рецептов остановлен." if (state.get("job") or {}).get("state") == "stopped" else "Активной задачи производства нет."
+        return factorio_stop_message(state)
     craft = re.fullmatch(r"(?:сделай|изготовь|скрафти|craft)\s+([0-9]{1,3})\s+([a-z0-9_-]+)", body, re.I)
     if craft:
         quantity, recipe = craft.groups()
@@ -103,8 +136,12 @@ def factorio_reply(question, config):
         return f"Factorio подтвердила исследование {result['research']} в очереди."
     if not re.match(r"^(?:что|какое|какая|какие|какой|где|покажи|координаты|статус|прогресс|инвентарь|исследование|status)\b", body, re.I):
         return None
-    data = {**factorio_link.request(config, "status"), "age": 0} if factorio_link.configured(config) else snapshot(path_for(config))
-    prefix = "По последнему снимку Factorio. " if data["age"] > 10 else ""
+    connection = factorio_status(config)
+    data = connection["state"]
+    if data is None:
+        return connection["message"]
+    prefix = ("По локальному снимку Factorio (сервер недоступен). " if connection["message"] else
+              "По последнему снимку Factorio. " if data["age"] > 10 else "")
     if re.search(r"задач|производств|craft", body, re.I):
         job = data.get("job")
         if not job:

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 mod media;
+mod lip_sync;
 
 #[no_mangle]
 pub extern "C" fn jarvis_native_version() -> u32 { 1 }
@@ -64,12 +65,41 @@ pub unsafe extern "C" fn jarvis_resample(input: *const f32, len: usize, output: 
 struct Ring { data: Vec<f32>, cursor: usize }
 impl Ring {
     fn write(&mut self, x: &[f32]) {
-        for &v in x { self.data[self.cursor] = v; self.cursor = (self.cursor + 1) % self.data.len(); }
+        let size = self.data.len();
+        if x.len() >= size {
+            self.data.copy_from_slice(&x[x.len() - size..]);
+            self.cursor = 0;
+            return;
+        }
+        let (first, rest) = x.split_at(x.len().min(size - self.cursor));
+        self.data[self.cursor..self.cursor + first.len()].copy_from_slice(first);
+        self.data[..rest.len()].copy_from_slice(rest);
+        self.cursor = (self.cursor + x.len()) % size;
     }
     fn read(&self, out: &mut [f32]) {
         let start = (self.cursor + self.data.len() - out.len()) % self.data.len();
-        for (i,v) in out.iter_mut().enumerate() { *v = self.data[(start+i) % self.data.len()]; }
+        let first = out.len().min(self.data.len() - start);
+        let (head, tail) = out.split_at_mut(first);
+        head.copy_from_slice(&self.data[start..start + first]);
+        tail.copy_from_slice(&self.data[..tail.len()]);
     }
+}
+
+/// Return the number of rows written, or a negative ABI error code. Each row is five f64 values.
+#[no_mangle]
+pub unsafe extern "C" fn jarvis_lip_acoustic(
+    input: *const f32, len: usize, output: *mut [f64; 5], capacity: usize, rate: u32, step: usize,
+) -> isize {
+    if input.is_null() || output.is_null() || len > 100_000_000 || rate == 0 || step == 0 || step > rate as usize {
+        return -1;
+    }
+    let count = len.div_ceil(step);
+    if capacity < count { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        lip_sync::acoustic(std::slice::from_raw_parts(input, len), rate, step,
+                           std::slice::from_raw_parts_mut(output, count));
+        count as isize
+    })).unwrap_or(-2)
 }
 #[no_mangle]
 pub extern "C" fn jarvis_ring_new(capacity: usize) -> *mut std::ffi::c_void {

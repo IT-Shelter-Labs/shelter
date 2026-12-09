@@ -9,6 +9,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -34,7 +36,11 @@ class TikTokVoiceService : AccessibilityService() {
 
     private fun videoWindow(): AccessibilityNodeInfo? = rootInActiveWindow?.takeIf { it.packageName?.toString() in PACKAGES }
 
-    private suspend fun applyCommand(action: VideoAction): String {
+    private val commands = Mutex()
+
+    private suspend fun applyCommand(action: VideoAction): String = commands.withLock { applyInActiveFeed(action) }
+
+    private suspend fun applyInActiveFeed(action: VideoAction): String {
         val root = videoWindow() ?: return "Откройте ленту TikTok."
         return when (action) {
             VideoAction.NEXT, VideoAction.PREVIOUS -> {
@@ -94,6 +100,7 @@ class TikTokVoiceService : AccessibilityService() {
             overlay.top <= bottom && overlay.bottom >= top) {
             val left = (overlay.left - bounds.left).coerceAtLeast(0)
             val right = (bounds.right - overlay.right).coerceAtLeast(0)
+            if (maxOf(left, right) < 24 * resources.displayMetrics.density) return false
             if (left >= right) bounds.left + left / 2f else bounds.right - right / 2f
         } else center
         val path = Path().apply {
@@ -131,9 +138,9 @@ class TikTokVoiceService : AccessibilityService() {
     }
 
     private val missingButton = "TikTok не показал доступную кнопку для этого действия."
-    private val likeLabels = setOf("like", "like video", "нравится", "лайк", "поставить лайк")
+    private val likeLabels = setOf("like", "like video", "нравится", "лайк", "поставить лайк", "поставить отметку нравится")
     private val likedLabels = setOf("unlike", "liked", "убрать лайк", "не нравится", "удалить отметку нравится")
-    private val favoriteLabels = setOf("add to favorites", "add to favourites", "favorites", "в избранное", "добавить в избранное")
+    private val favoriteLabels = setOf("add to favorites", "add to favourites", "favorites", "в избранное", "добавить в избранное", "сохранить в избранное")
     private val savedLabels = setOf("remove from favorites", "remove from favourites", "убрать из избранного", "удалить из избранного")
     private val shareLabels = setOf("share", "share video", "поделиться", "поделиться видео")
     private val repostLabels = setOf("repost", "репост", "сделать репост")

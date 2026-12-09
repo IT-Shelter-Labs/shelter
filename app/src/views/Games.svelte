@@ -4,9 +4,11 @@
   import MinecraftCompanion from "../components/MinecraftCompanion.svelte";
   import MinecraftNpc from "../components/MinecraftNpc.svelte";
   import FactorioCompanion from "../components/FactorioCompanion.svelte";
+  import { api } from "../lib/api";
   import { open } from "../lib/fileDialogs";
-  import { app, get, set, nav, toastError } from "../lib/store.svelte";
+  import { app, get, set, nav, saveNow, toastError } from "../lib/store.svelte";
   import { t as uiText } from "../lib/i18n.svelte";
+  import { poll as pollVisible } from "../lib/poll";
 
   const games = [
     { id: "minecraft", title: "Minecraft", icon: Blocks, detail: "Напарник в мире Java Edition" },
@@ -19,16 +21,26 @@
     blocked: "Не хватает материалов или рецепт недоступен", stopped: "Остановлено", timeout: "Истекло время задачи",
   };
   type State = { player: string; surface: string; x: number; y: number; research: string; progress: number; age: number; inventory: { name: string; count: number }[]; job?: Job };
-  type Snapshot = { path: string; state: State | null; message: string };
+  type Snapshot = { path: string; state: State | null; message: string; source?: "rcon" | "snapshot" };
   let selected = $state("");
   const game = $derived(selected || nav.sub || "minecraft");
   let status = $state<Snapshot | null>(null);
+  let factorioRevision = 0;
+  let linkApplied = $state(true);
+  let stopNotice = $state("");
   let mod = $state("");
   let factorioBranch = $state<"2.0" | "2.1">("2.1");
   let hoiMod = $state("");
   let hoiTools = $state<string[]>([]);
   let hoiOutput = $state("");
   let hoiRunning = $state(false);
+  let hoiUncertain = $state(false);
+  let hoiBusy = $state(false);
+  let hoiError = $state("");
+  let hoiGameRunning = $state<boolean | null>(null);
+  let hoiChecked = $state(false);
+  let hoiDate = $state<string | null>(null);
+  let hoiFinished = $state(false);
   let days = $state<number | undefined>(3);
   let equipment = $state("");
   let factories = $state<number | undefined>(1);
@@ -38,6 +50,10 @@
   let busy = $state(false);
   const saved = $derived(get<string>("factorio.snapshot", ""));
   const online = $derived(!!app.status);
+  const canAdvance = $derived(online && !hoiBusy && !hoiRunning && !hoiUncertain
+    && hoiGameRunning !== false && !!hoiDate && hoiTools.includes("hoi4_advance")
+    && hoiTools.includes("hoi4_clock") && Number.isInteger(days) && (days ?? 0) >= 1 && (days ?? 0) <= 14);
+  const validFactories = $derived(Number.isInteger(factories) && (factories ?? 0) >= 1 && (factories ?? 0) <= 5);
   let recipe = $state("");
   let quantity = $state<number | undefined>(10);
   let technology = $state("");
@@ -45,6 +61,7 @@
   let port = $state<number | undefined>(get<number>("factorio.rcon_port", 27015));
   let password = $state("");
   const remote = $derived(!!get<string>("factorio.player", ""));
+  const factorioReady = $derived(online && status?.source === "rcon");
   type CraftPlan = { craftable: number; ingredients: { name: string; type: string; required: number; carried: number }[] };
   let plan = $state<CraftPlan | null>(null);
   let researchNotice = $state("");
@@ -56,42 +73,40 @@
     ? `/shelter-craft ${recipe.trim()} ${quantity}` : "");
 
   $effect(() => {
-    if (game !== "factorio" || !online) return;
+    if (game !== "factorio" || !online || !linkApplied) return;
     const path = saved;
     const useRemote = remote;
     let active = true;
-    let pending = false;
-    async function poll() {
-      if (pending || document.hidden) return;
-      pending = true;
+    const stop = pollVisible(async () => {
+      if (busy) return;
+      const revision = factorioRevision;
       try {
         const next = await factorio<Snapshot>({ op: "status", path: useRemote ? "" : path });
-        if (active) status = next;
+        if (active && revision === factorioRevision) {
+          status = next;
+          if (next.source !== "rcon") plan = null;
+        }
       } catch {
-        if (active) status = null;
-      } finally { pending = false; }
-    }
-    void poll();
-    const timer = setInterval(poll, 2200);
-    return () => { active = false; clearInterval(timer); };
+        if (active && revision === factorioRevision) { status = null; plan = null; }
+      }
+    }, 2200, false);
+    return () => { active = false; stop(); };
   });
 
   $effect(() => {
-    if (game !== "hoi4" || !online || !hoiRunning || busy) return;
-    const timer = setTimeout(() => {
-      if (!document.hidden) void hoiAction("progress");
-      else void hoiAction("progress", false);
-    }, 3500);
-    return () => clearTimeout(timer);
+    if (game !== "hoi4" || !online || !hoiRunning || hoiUncertain) return;
+    return pollVisible(() => hoiAction("progress"), 3500, false);
   });
 
   function factorio<T>(body: Record<string, unknown>) {
     return invoke<T>("core_post", { path: "/api/factorio", body });
   }
   async function check(path = saved) {
+    if (busy || !linkApplied) return;
+    factorioRevision++;
     busy = true;
     try { status = await factorio({ op: "status", path }); }
-    catch (error) { toastError(error); }
+    catch (error) { status = null; plan = null; toastError(error); }
     finally { busy = false; }
   }
   async function choose() {
@@ -115,50 +130,112 @@
     catch (error) { toastError(error); }
     finally { busy = false; }
   }
-  async function hoiAction(action: string, announceErrors = true) {
-    busy = true;
+  async function hoiAction(action: string) {
+    if (hoiBusy || !online) return;
+    hoiBusy = true;
+    hoiError = "";
     try {
       const target = action === "start-focus" ? hoiFocus : hoiResearch;
-      type Reply = { text: string; available?: string[]; running?: boolean };
+      type Reply = { text: string; available?: string[]; running?: boolean; game_running?: boolean | null;
+                     date?: string | null; finished?: boolean; status_error?: string; clock_error?: string; telemetry_required?: boolean };
       let result = await factorio<Reply>({ op: "hoi4-live", action, days, equipment, factories, target });
-      if (action === "progress" && hoiRunning && result.running === false) {
-        hoiRunning = false;
-        result = await factorio<Reply>({ op: "hoi4-live", action: "result" });
+      const date = result.date;
+      const clockStopped = action === "progress" && result.running === false;
+      if (clockStopped && (hoiRunning || hoiUncertain)) {
+        try {
+          result = await factorio<Reply>({ op: "hoi4-live", action: "result" });
+        } catch (error) {
+          // Clock status is known; the report can be unavailable after a restart.
+          hoiError = String(error);
+        }
       }
-      if (action === "connect") hoiTools = result.available ?? [];
-      if (result.running !== undefined) hoiRunning = result.running;
+      if (action === "connect") {
+        hoiChecked = true;
+        hoiTools = result.available ?? [];
+        hoiGameRunning = result.game_running ?? null;
+        hoiDate = date ?? null;
+        hoiError = [result.status_error, result.clock_error].filter(Boolean).join(" · ");
+        hoiUncertain = !!result.clock_error && !result.telemetry_required;
+        hoiRunning = result.running ?? false;
+        hoiFinished = false;
+      }
+      if (action === "status") hoiGameRunning = result.game_running ?? null;
+      if (action === "progress") hoiDate = result.date ?? date ?? null;
+      else if (result.finished && result.date) hoiDate = result.date;
+      if (result.running !== undefined) {
+        hoiRunning = result.running;
+        hoiUncertain = false;
+      }
+      if (action === "advance" || result.finished !== undefined) hoiFinished = !!result.finished;
       hoiOutput = result.text;
     } catch (error) {
-      if (action === "connect") hoiTools = [];
-      if (action === "progress") hoiRunning = false;
-      if (announceErrors) toastError(error);
-    } finally { busy = false; }
+      if (action === "connect") {
+        hoiChecked = false;
+        hoiTools = [];
+        hoiGameRunning = null;
+        hoiDate = null;
+      }
+      if (["connect", "progress", "advance", "stop"].includes(action)) {
+        hoiRunning = false;
+        hoiUncertain = true;
+      }
+      hoiError = String(error);
+    } finally { hoiBusy = false; }
   }
   async function copyCommand(value: string) {
     try { await navigator.clipboard.writeText(value); }
     catch (error) { toastError(error); }
   }
-  function saveLink() {
-    if (player && (!/^[\w.-]{1,60}$/.test(player.trim()) || !port || !Number.isInteger(port) || port > 65535 || port < 1)) return;
-    set("factorio.rcon_port", port ?? 27015);
-    if (password) { set("factorio.rcon_password", password); password = ""; }
-    set("factorio.player", player.trim());
+  async function saveLink() {
+    if (busy) return;
+    const name = player.trim();
+    if (name && (!/^[\w.-]{1,60}$/.test(name) || !port || !Number.isInteger(port) || port > 65535 || port < 1)) return;
+    busy = true;
+    linkApplied = false;
+    factorioRevision++;
     status = null;
     plan = null;
+    stopNotice = "";
+    researchNotice = "";
+    blueprintNotice = machineNotice = null;
+    try {
+      set("factorio.rcon_port", port ?? 27015, false);
+      if (password) set("factorio.rcon_password", password, false);
+      set("factorio.player", name, false);
+      await saveNow();
+      if (app.core?.running || online) await api.reloadSettings();
+      password = "";
+      linkApplied = true;
+    } catch (error) {
+      toastError(error);
+    } finally { busy = false; }
+    if (linkApplied && online) await check();
   }
   async function gameAction(op: "plan" | "craft" | "stop" | "research" | "build" | "machine") {
+    if (busy || !online || !linkApplied || (op !== "stop" && !factorioReady)) return;
+    factorioRevision++;
+    if (op === "stop" || op === "craft") stopNotice = "";
     busy = true;
     try {
-      const result = await factorio<State & CraftPlan & { placed: number; total: number; machine: string; recipe: string }>({
+      const result = await factorio<State & CraftPlan & { placed: number; total: number; machine: string; recipe: string; stopped?: boolean }>({
         op, recipe: op === "research" ? technology.trim() : recipe.trim(), count: quantity, x: buildX, y: buildY,
       });
       if (op === "plan") plan = result;
       else if (op === "research") researchNotice = result.research;
       else if (op === "build") blueprintNotice = { placed: result.placed, total: result.total };
       else if (op === "machine") machineNotice = { machine: result.machine, recipe: result.recipe };
-      else { status = { path: "127.0.0.1 · RCON", state: { ...result, age: 0 }, message: "" }; plan = null; }
-    } catch (error) { toastError(error); }
-    finally { busy = false; }
+      else {
+        status = { path: "127.0.0.1 · RCON", state: { ...result, age: 0 }, message: "", source: "rcon" };
+        plan = null;
+        if (op === "stop") stopNotice = result.stopped === true
+          ? "Новые крафты остановлены. Рецепт в очереди может закончиться."
+          : "Активной задачи производства нет.";
+      }
+    } catch (error) {
+      status = null;
+      plan = null;
+      toastError(error);
+    } finally { busy = false; }
   }
 </script>
 
@@ -188,7 +265,7 @@
       </select></label>
       <button class="btn" disabled={busy || !app.status} onclick={prepare}><Download size={15} />{uiText("Подготовить мод Factorio")}</button>
       <button class="btn" disabled={busy || !app.status} onclick={choose}><FolderOpen size={15} />{uiText("Выбрать файл данных")}</button>
-      <button class="btn" disabled={busy || !app.status} onclick={() => check()}><RefreshCw size={15} />{uiText("Проверить данные")}</button>
+      <button class="btn" disabled={busy || !app.status || !linkApplied} onclick={() => check()}><RefreshCw size={15} />{uiText("Проверить данные")}</button>
     </div>
     {#if mod}<p class="mono dim">{mod}</p>{/if}
     <FactorioCompanion {online} />
@@ -198,10 +275,10 @@
       <summary>{uiText("Управление с компьютера через RCON")}</summary>
       <p>{uiText("Запустите свой сервер с RCON на этом компьютере, установите мод 0.3.0 и в игре введите /shelter-remote. Чтобы вернуться к локальному экспорту, очистите имя игрока.")}</p>
       <div class="buttons">
-        <label>{uiText("Имя игрока")} <input bind:value={player} maxlength="60" /></label>
-        <label>{uiText("Порт RCON")} <input type="number" bind:value={port} min="1" max="65535" /></label>
-        <label>{uiText("Пароль RCON")} <input type="password" bind:value={password} autocomplete="off" /></label>
-        <button class="btn" onclick={saveLink}>{uiText("Сохранить")}</button>
+        <label>{uiText("Имя игрока")} <input bind:value={player} maxlength="60" disabled={busy} /></label>
+        <label>{uiText("Порт RCON")} <input type="number" bind:value={port} min="1" max="65535" disabled={busy} /></label>
+        <label>{uiText("Пароль RCON")} <input type="password" bind:value={password} autocomplete="off" disabled={busy} /></label>
+        <button class="btn" disabled={busy} onclick={saveLink}>{uiText("Сохранить")}</button>
       </div>
     </details>
     <div class="buttons">
@@ -209,10 +286,14 @@
       <label>{uiText("Количество")} <input type="number" bind:value={quantity} oninput={() => (plan = null)} min="1" max="100" step="1" /></label>
     </div>
     {#if remote}
+      {#if !factorioReady}<p class="dim" role="status">{uiText(status?.state
+        ? "RCON не отвечает. Локальный снимок доступен только для просмотра."
+        : "RCON ещё не подтвердил связь с игрой.")}</p>{/if}
+      {#if stopNotice}<p role="status">{uiText(stopNotice)}</p>{/if}
       <div class="buttons">
-        <button class="btn" disabled={busy || !online || !command} onclick={() => gameAction("plan")}>{uiText("Проверить материалы")}</button>
-        <button class="btn primary" disabled={busy || !online || !command || !!status?.state?.job && ["waiting", "crafting"].includes(status.state.job.state)} onclick={() => gameAction("craft")}>{uiText("Запустить производство")}</button>
-        <button class="btn" disabled={busy || !online} onclick={() => gameAction("stop")}>{uiText("Остановить производство")}</button>
+        <button class="btn" disabled={busy || !factorioReady || !command} onclick={() => gameAction("plan")}>{uiText("Проверить материалы")}</button>
+        <button class="btn primary" disabled={busy || !factorioReady || !command || !!status?.state?.job && ["waiting", "crafting"].includes(status.state.job.state)} onclick={() => gameAction("craft")}>{uiText("Запустить производство")}</button>
+        <button class="btn" disabled={busy || !online || !linkApplied} onclick={() => gameAction("stop")}>{uiText("Остановить производство")}</button>
       </div>
       {#if plan}
         <p role="status">{uiText("Доступно ручных выполнений")}: {plan.craftable}</p>
@@ -220,7 +301,7 @@
       {/if}
       <div class="buttons">
         <label>{uiText("ID технологии")} <input bind:value={technology} placeholder="automation" maxlength="160" /></label>
-        <button class="btn" disabled={busy || !online || !/^[\w-]{1,160}$/.test(technology.trim())} onclick={() => gameAction("research")}>{uiText("Поставить исследование в очередь")}</button>
+        <button class="btn" disabled={busy || !factorioReady || !/^[\w-]{1,160}$/.test(technology.trim())} onclick={() => gameAction("research")}>{uiText("Поставить исследование в очередь")}</button>
       </div>
       {#if researchNotice}<p role="status">{uiText("Поставлено в очередь")}: {researchNotice}</p>{/if}
       <details>
@@ -229,8 +310,8 @@
         <div class="buttons">
           <label>X <input type="number" step="1" bind:value={buildX} /></label>
           <label>Y <input type="number" step="1" bind:value={buildY} /></label>
-          <button class="btn" disabled={busy || !online || !Number.isInteger(buildX) || !Number.isInteger(buildY)} onclick={() => gameAction("build")}>{uiText("Разместить чертёж")}</button>
-          <button class="btn" disabled={busy || !online || !/^[\w-]{1,160}$/.test(recipe.trim()) || !Number.isInteger(buildX) || !Number.isInteger(buildY)} onclick={() => gameAction("machine")}>{uiText("Назначить рецепт автомату")}</button>
+          <button class="btn" disabled={busy || !factorioReady || !Number.isInteger(buildX) || !Number.isInteger(buildY)} onclick={() => gameAction("build")}>{uiText("Разместить чертёж")}</button>
+          <button class="btn" disabled={busy || !factorioReady || !/^[\w-]{1,160}$/.test(recipe.trim()) || !Number.isInteger(buildX) || !Number.isInteger(buildY)} onclick={() => gameAction("machine")}>{uiText("Назначить рецепт автомату")}</button>
         </div>
         <p class="dim">{uiText("Для сборочного автомата укажите его координаты и ID рецепта выше. Автомат должен быть в пределах досягаемости и без другого активного рецепта.")}</p>
         {#if blueprintNotice}<p role="status">{uiText("Размещено строительных призраков")}: {blueprintNotice.placed}/{blueprintNotice.total}</p>{/if}
@@ -243,6 +324,7 @@
     {#if !remote}<button class="btn sm" onclick={() => copyCommand("/shelter-stop")}>{uiText("Скопировать команду остановки")}</button>{/if}
     {#if status}
       <p class="mono dim">{status.path}</p>
+      {#if status.message}<p role="status">{uiText(status.message)}</p>{/if}
       {#if status.state}
         {@const state = status.state}
         <p><b>{state.player}</b> · {state.surface} · {Math.round(state.x)}, {Math.round(state.y)}</p>
@@ -253,7 +335,7 @@
           <progress aria-label={uiText("Прогресс производства")} max={state.job.total} value={state.job.done}></progress>
         {/if}
         <ul>{#each state.inventory as item}<li>{item.name} × {item.count}</li>{/each}</ul>
-      {:else}<p role="status">{uiText(status.message)}</p>{/if}
+      {/if}
     {/if}
     <p class="dim">{uiText("В игре спросите: «Что у меня в инвентаре в Factorio?» или «Factorio, какое сейчас исследование?»")}</p>
   </section>
@@ -261,32 +343,44 @@
   <section class="card">
     <h3>{uiText("Управление кампанией")}</h3>
     <p>{uiText("Установите HOI4 Live Tools отдельно и добавьте его в «Подключения → Внешние инструменты» с ID hoi4-live. Разрешите инструменты кампании в настройках.")}</p>
+    {#if hoiChecked}
+      <p role="status">{uiText(hoiTools.length ? "Адаптер подключён" : "Адаптер отвечает, но ни один инструмент панели не разрешён.")}
+        {#if hoiGameRunning === false} · {uiText("Окно HOI4 не найдено.")}{:else if hoiGameRunning === true} · {uiText("Окно HOI4 найдено.")}{/if}
+      </p>
+      {#if hoiTools.includes("hoi4_clock") && !hoiDate && !hoiRunning}
+        <p class="dim">{uiText("Для автохода нужна дата из телеметрии. Загрузите кампанию с модом телеметрии адаптера и проверьте прогресс.")}</p>
+      {/if}
+    {/if}
+    {#if hoiUncertain}<p class="dim" role="status">{uiText("Состояние автохода неизвестно. Проверьте прогресс в игре перед повтором.")}</p>{/if}
+    {#if hoiFinished}<p class="dim" role="status">{uiText("Автоход завершён. Игра может всё ещё идти. При необходимости поставьте её на паузу.")}</p>{/if}
+    {#if hoiError}<p role="alert">{uiText(hoiError)}</p>{/if}
     <div class="buttons">
-      <button class="btn" disabled={busy || !online} onclick={() => hoiAction("connect")}><RefreshCw size={15} />{uiText("Проверить адаптер")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_status")} onclick={() => hoiAction("status")}>{uiText("Статус игры")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_briefing")} onclick={() => hoiAction("briefing")}>{uiText("Сводка кампании")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_research")} onclick={() => hoiAction("research")}>{uiText("Слоты исследований")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_production")} onclick={() => hoiAction("production")}>{uiText("Линии производства")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_focus")} onclick={() => hoiAction("focus")}>{uiText("Текущий фокус")}</button>
+      <button class="btn" disabled={hoiBusy || !online} onclick={() => hoiAction("connect")}><RefreshCw size={15} />{uiText("Проверить адаптер")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_status")} onclick={() => hoiAction("status")}>{uiText("Статус игры")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_briefing")} onclick={() => hoiAction("briefing")}>{uiText("Сводка кампании")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_research")} onclick={() => hoiAction("research")}>{uiText("Слоты исследований")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_production")} onclick={() => hoiAction("production")}>{uiText("Линии производства")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_focus")} onclick={() => hoiAction("focus")}>{uiText("Текущий фокус")}</button>
     </div>
     <div class="buttons">
       <label>{uiText("Игровые дни")} <input type="number" bind:value={days} min="1" max="14" step="1" /></label>
-      <button class="btn primary" disabled={busy || !days || !hoiTools.includes("hoi4_advance") || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("advance")}>{uiText("Запустить ход кампании")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("progress")}>{uiText("Проверить прогресс")}</button>
-      <button class="btn" disabled={busy || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("stop")}>{uiText("Остановить ход кампании")}</button>
+      <button class="btn primary" disabled={!canAdvance} onclick={() => hoiAction("advance")}>{uiText("Запустить ход кампании")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("progress")}>{uiText("Проверить прогресс")}</button>
+      <button class="btn" disabled={hoiBusy || !online || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("stop")}>{uiText("Остановить ход кампании")}</button>
+      <button class="btn" disabled={hoiBusy || !online || hoiRunning || !hoiTools.includes("hoi4_clock")} onclick={() => hoiAction("pause")}>{uiText("Поставить игру на паузу")}</button>
     </div>
     <div class="buttons">
       <label>{uiText("Снаряжение")} <input bind:value={equipment} placeholder="infantry_equipment_1" maxlength="120" /></label>
       <label>{uiText("Военные заводы")} <input type="number" bind:value={factories} min="1" max="5" step="1" /></label>
-      <button class="btn" disabled={busy || !equipment.trim() || !factories || !hoiTools.includes("hoi4_production")} onclick={() => hoiAction("line")}>{uiText("Добавить линию")}</button>
+      <button class="btn" disabled={hoiBusy || !online || hoiGameRunning === false || !equipment.trim() || !validFactories || !hoiTools.includes("hoi4_production")} onclick={() => hoiAction("line")}>{uiText("Добавить линию")}</button>
     </div>
     <div class="buttons">
       <label>{uiText("ID технологии")} <input bind:value={hoiResearch} placeholder="basic_machine_tools" maxlength="120" /></label>
-      <button class="btn" disabled={busy || !hoiResearch.trim() || !hoiTools.includes("hoi4_research")} onclick={() => hoiAction("start-research")}>{uiText("Начать в свободном слоте")}</button>
+      <button class="btn" disabled={hoiBusy || !online || hoiGameRunning === false || !hoiResearch.trim() || !hoiTools.includes("hoi4_research")} onclick={() => hoiAction("start-research")}>{uiText("Начать в свободном слоте")}</button>
     </div>
     <div class="buttons">
       <label>{uiText("ID фокуса")} <input bind:value={hoiFocus} placeholder="USA_continue_the_new_deal" maxlength="120" /></label>
-      <button class="btn" disabled={busy || !hoiFocus.trim() || !hoiTools.includes("hoi4_focus")} onclick={() => hoiAction("start-focus")}>{uiText("Начать фокус")}</button>
+      <button class="btn" disabled={hoiBusy || !online || hoiGameRunning === false || !hoiFocus.trim() || !hoiTools.includes("hoi4_focus")} onclick={() => hoiAction("start-focus")}>{uiText("Начать фокус")}</button>
     </div>
     {#if hoiOutput}<pre class="game-output" role="status">{hoiOutput}</pre>{/if}
   </section>

@@ -3,12 +3,15 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 const LABEL: &str = "avatar";
+const HIDDEN_RETENTION: Duration = Duration::from_secs(45);
 static SNAPSHOT: Mutex<Option<Value>> = Mutex::new(None);
+static HIDDEN_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 static GEOMETRY: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
 static INTERACTIVE: Mutex<Option<bool>> = Mutex::new(None);
 static MENU_OPEN: Mutex<bool> = Mutex::new(false);
@@ -44,6 +47,7 @@ fn hide(app: &AppHandle) {
         set_visible(&w, false);
         let _ = ignore_cursor(&w, true);
         *INTERACTIVE.lock().unwrap() = None;
+        HIDDEN_SINCE.lock().unwrap().get_or_insert_with(Instant::now);
     }
 }
 
@@ -92,8 +96,8 @@ fn extended_style(window: &WebviewWindow, mask: u32, enabled: bool) -> Result<()
 
 #[cfg(windows)]
 fn ignore_cursor(window: &WebviewWindow, ignore: bool) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
-    extended_style(window, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0, ignore)
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+    extended_style(window, WS_EX_TRANSPARENT.0, ignore)
 }
 
 #[cfg(not(windows))]
@@ -163,6 +167,7 @@ pub fn clip(w: &WebviewWindow, rects: &[[f64; 4]]) -> Result<(), String> {
 pub fn clip(_w: &WebviewWindow, _rects: &[[f64; 4]]) -> Result<(), String> { Ok(()) }
 
 fn show(app: &AppHandle, model: &str) {
+    *HIDDEN_SINCE.lock().unwrap() = None;
     if let Some(w) = app.get_webview_window(LABEL) {
         set_visible(&w, true);
         #[cfg(windows)]
@@ -200,7 +205,15 @@ fn show(app: &AppHandle, model: &str) {
         }
     }
     #[cfg(windows)]
-    { *WINDOW_REGION.lock().unwrap() = None; }
+    {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
+        *WINDOW_REGION.lock().unwrap() = None;
+        // Keep the compositor surface in the same mode when the mouse starts a drag.
+        if extended_style(&w, WS_EX_LAYERED.0, true).is_err() {
+            let _ = w.destroy();
+            return;
+        }
+    }
     if clip(&w, &[]).is_err() || ignore_cursor(&w, true).is_err() {
         let _ = w.destroy();
         return;
@@ -209,6 +222,45 @@ fn show(app: &AppHandle, model: &str) {
     set_visible(&w, true);
     #[cfg(windows)]
     no_backdrop(&w);
+}
+
+fn retention_elapsed(hidden: Option<Instant>, now: Instant) -> bool {
+    hidden.is_some_and(|since| now.saturating_duration_since(since) >= HIDDEN_RETENTION)
+}
+
+/// A hidden layer keeps its model warm for quick successive requests. After
+/// that grace period, let WebView release its renderer and GPU resources.
+pub fn reap_idle(app: &AppHandle) {
+    if !retention_elapsed(*HIDDEN_SINCE.lock().unwrap(), Instant::now()) { return; }
+    let handle = app.clone();
+    let app = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        // A show request may have arrived while the monitor queued this callback.
+        let mut hidden = HIDDEN_SINCE.lock().unwrap();
+        if !retention_elapsed(*hidden, Instant::now()) { return; }
+        *hidden = None;
+        if let Some(window) = app.get_webview_window(LABEL) {
+            if window.is_visible().unwrap_or(true) { return; }
+            if window.destroy().is_ok() {
+                RENDER_STATE.lock().unwrap().clear();
+            } else {
+                *hidden = Some(Instant::now());
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn only_expired_hidden_windows_can_be_released() {
+        let hidden = Instant::now();
+        assert!(!retention_elapsed(None, hidden + HIDDEN_RETENTION));
+        assert!(!retention_elapsed(Some(hidden), hidden + HIDDEN_RETENTION - Duration::from_millis(1)));
+        assert!(retention_elapsed(Some(hidden), hidden + HIDDEN_RETENTION));
+    }
 }
 
 fn union(rects: &[(i32, i32, u32, u32)]) -> Option<(i32, i32, u32, u32)> {

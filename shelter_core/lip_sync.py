@@ -16,6 +16,7 @@ import threading
 
 import numpy as np
 from shelter_core import audio_io as wavfile
+from shelter_core import native_runtime
 
 ROOT = ROOT_PATH
 RATE = 50
@@ -41,6 +42,9 @@ def acoustic(rate, samples):
     """Deterministic spectral vowel mixtures with silence and fricative gating."""
     x = pcm(rate, samples)
     step = max(1, round(rate / RATE))
+    accelerated = native_runtime.lip_acoustic(x, rate, step)
+    if accelerated is not None:
+        return accelerated
     result = []
     for i in range(0, len(x), step):
         frame = x[max(0, i - step):i + step]

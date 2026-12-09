@@ -7,7 +7,7 @@ from shelter_core import pc
 from shelter_core import tasks
 
 _local = threading.local()
-OWN = {"jarvis","jarvis-hud","jarvis.exe","jarvis-hud.exe"}
+OWN = {"jarvis", "jarvis-hud", "shelter", "jarvis.exe", "jarvis-hud.exe", "shelter.exe"}
 
 
 class InputUncertain(RuntimeError):

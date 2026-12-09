@@ -3,6 +3,7 @@ export const vowels = ["aa", "ih", "ou", "ee", "oh"] as const;
 export class Lips {
   private queue: { at: number; end: number; weights: number[] }[] = [];
   private end = 0;
+  hasPlayback(now: number) { return this.end > now; }
   clear() { this.queue = []; this.end = 0; }
   push(event: any, now: number) {
     if (event.clear) { this.clear(); return; }

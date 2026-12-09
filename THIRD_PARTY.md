@@ -3,6 +3,8 @@
 **English** · [Русский](docs/ru/THIRD_PARTY.md) · [日本語](docs/ja/THIRD_PARTY.md) · [简体中文](docs/zh-CN/THIRD_PARTY.md)
 
 - Quaternius and Mesh2Motion animations use CC0. Sources and checksums are listed in [the animation notices](app/public/animations/NOTICE.md).
+- [OpenANImates](https://github.com/howdeploy/OpenANImates) ([MIT](app/public/animations/OPENANIMATES-LICENSE.txt)) and OpenANI-1 ([Apache 2.0](tools/openani_runtime/LICENSE), [NOTICE](tools/openani_runtime/NOTICE)).
+- The optional avatar catalog links to separate VRMs for Miyabi (T-T), Mita (Kysaka / Niko), and Ryuko Matoi (Kazuma / Studio TRIGGER). Credits and the creator's terms are linked alongside the [GitHub download assets](https://github.com/IT-Shelter-Labs/shelter/releases/tag/avatar-catalog-v1).
 - Tauri, Svelte, Three.js, @pixiv/three-vrm, and Lucide versions are pinned in Cargo.lock and package-lock.json. See each project or package for its license.
 - Discord voice uses [discord.js](https://github.com/discordjs/discord.js) and its voice library with [davey](https://github.com/Snazzah/davey) and [OpusScript](https://github.com/abalabahaha/opusscript). Dependency versions and licenses are recorded in the voice component's npm lockfile. Telegram account access uses [Telethon](https://pypi.org/project/Telethon/1.45.0/) under MIT and [websockets](https://pypi.org/project/websockets/17.0.1/) under BSD-3-Clause. The channel design draws on [OpenJarvis](https://github.com/open-jarvis/OpenJarvis), Apache-2.0.
 - Telegram sign-in QR codes use [python-qrcode](https://pypi.org/project/qrcode/8.2/) under BSD-3-Clause and [PyPNG](https://pypi.org/project/pypng/0.20220715.0/) under MIT.

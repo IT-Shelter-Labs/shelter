@@ -27,7 +27,9 @@
     offline: ["Выключен", "Включите Джарвиса, чтобы он слушал"],
     starting: ["Запускаюсь", "Загружаю слух и голос…"],
     error: ["Голосовой ввод недоступен", "Проверьте микрофон и распознавание в настройках. Можно написать в чат."],
-    confirm: ["Жду подтверждения", "Скажите «да» или «нет»"],
+    confirm: ["Жду подтверждения", s?.confirmation_needs_wake
+      ? "Нажмите «Говорить» или позовите по имени, затем скажите «да» или «нет»."
+      : "Скажите «да» или «нет»"],
     speaking: ["Говорю", "Скажите «стоп», чтобы прервать"],
     thinking: ["Думаю", s?.task ? `«${s.task}»` : "Нейросеть готовит ответ"],
     executing: ["Выполняю", s?.task || "Задача в работе"],
@@ -57,7 +59,7 @@
       {#if !app.core?.running}
         <button class="btn primary lg" onclick={() => api.coreStart().catch(toastError)}><Power size={17} />{uiText(" Включить")}</button>
       {:else}
-        <button class="btn primary lg" disabled={!s || micFailed} onclick={talk} title={uiText("Как сказать «" + String(wake) + "» (" + String(get('wake.hotkey', 'Ctrl+Alt+J')) + ")")}><Mic size={17} />{uiText(" Говорить")}</button>
+        <button class="btn primary lg" disabled={!s || micFailed} onclick={talk} title={uiText(get("wake.hotkey_once", true) ? "Одна команда по кнопке" : "Как сказать «" + String(wake) + "» (" + String(get('wake.hotkey', 'Ctrl+Alt+J')) + ")")}><Mic size={17} />{uiText(" Говорить")}</button>
         <button class="btn stop lg" disabled={!busy} onclick={stop} title={uiText("Остановить речь, задачу и сценарии")}><Square size={15} />{uiText(" Стоп")}</button>
       {/if}
     </div>

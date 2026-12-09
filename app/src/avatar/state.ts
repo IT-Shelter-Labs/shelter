@@ -9,13 +9,13 @@ export type Mood = "idle" | "listening" | "thinking" | "speaking" | "confirm" | 
 export const MOODS: Mood[] = ["idle", "listening", "thinking", "speaking", "confirm", "error", "rest"];
 
 type Pose = Partial<Record<VRMHumanBoneName, [number, number, number]>>;
-type Ctx = { t: number; since: number; level: number; armSign: { left: number; right: number } };
+type Ctx = { t: number; since: number; level: number; armSign: { left: number; right: number }; steadyHead: boolean };
 
 /** Добавочные повороты (рад) в нормализованном пространстве VRM: x — кивок вниз, y — поворот, z — наклон к плечу. */
 const POSES: Record<Mood, (c: Ctx) => Pose> = {
   idle: () => ({}),
-  // Слушает: голова чуть набок к собеседнику, корпус подан вперёд.
-  listening: () => ({ neck: [0.03, 0, 0.05], head: [0.02, 0, 0.06], spine: [0.035, 0, 0] }),
+  // Слушает: слегка подаётся вперёд и наклоняет голову к собеседнику.
+  listening: (c) => ({ neck: [0.03, 0, c.steadyHead ? 0 : 0.05], head: [0.02, 0, c.steadyHead ? 0 : 0.06], spine: [0.035, 0, 0] }),
   // Думает: взгляд вверх и в сторону, медленное покачивание головой.
   thinking: (c) => ({ neck: [-0.1, 0.16, -0.05], head: [-0.13, 0.12 + Math.sin(c.t * 0.8) * 0.05, -0.09],
     chest: [0, 0.05, 0] }),
@@ -36,7 +36,8 @@ const POSES: Record<Mood, (c: Ctx) => Pose> = {
       leftUpperArm: [0, 0, c.armSign.left * -0.06], rightUpperArm: [0, 0, c.armSign.right * -0.06] };
   },
   // Отдыхает (давно без дела): расслабленно, иногда осматривается.
-  rest: (c) => ({ neck: [0.05, Math.sin(c.t * 0.21) * 0.18, 0.02], head: [0.04, Math.sin(c.t * 0.21 + 0.6) * 0.1, Math.sin(c.t * 0.13) * 0.04],
+  rest: (c) => ({ neck: [0.05, Math.sin(c.t * 0.21) * 0.18, c.steadyHead ? 0 : 0.02],
+    head: [0.04, Math.sin(c.t * 0.21 + 0.6) * 0.1, c.steadyHead ? 0 : Math.sin(c.t * 0.13) * 0.04],
     spine: [0.02, 0, 0] }),
 };
 
@@ -52,9 +53,11 @@ export class StateLayer {
   private euler = new THREE.Euler();
   private q = new THREE.Quaternion();
   private energy = 0;
+  private readonly steadyHead: boolean;
   private offsets = new Map<VRMHumanBoneName, {angles: THREE.Vector3; current: THREE.Quaternion}>();
 
-  constructor(humanoid: Pick<VRMHumanoid, "getNormalizedBoneNode">) {
+  constructor(humanoid: Pick<VRMHumanoid, "getNormalizedBoneNode">, steadyHead = false) {
+    this.steadyHead = steadyHead;
     for (const name of ["spine", "chest", "neck", "head", "leftUpperArm", "rightUpperArm", "leftLowerArm", "rightLowerArm"] as VRMHumanBoneName[]) {
       const bone = humanoid.getNormalizedBoneNode(name);
       if (bone) { this.bones.set(name, bone); this.offsets.set(name, {angles: new THREE.Vector3(), current: new THREE.Quaternion()}); }
@@ -85,7 +88,7 @@ export class StateLayer {
     const k = 1 - Math.exp(-Math.max(0, dt) * 5);                 // ≈0.4 с на смену состояния
     for (const mood of MOODS) this.weights[mood] += ((mood === this.current ? 1 : 0) - this.weights[mood]) * k;
     this.presence += ((1 - busy) - this.presence) * (1 - Math.exp(-Math.max(0, dt) * 8));
-    const ctx: Ctx = { t: now, since: now - this.changed, level: this.energy, armSign: this.armSign };
+    const ctx: Ctx = { t: now, since: now - this.changed, level: this.energy, armSign: this.armSign, steadyHead: this.steadyHead };
     for (const value of this.offsets.values()) value.angles.set(0, 0, 0);
     for (const mood of MOODS) {
       const w = this.weights[mood];

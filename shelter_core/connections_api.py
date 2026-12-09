@@ -48,10 +48,12 @@ def test(data, config):
             client = obs.Client({"url": str(data.get("url") or "ws://127.0.0.1:4455"),
                                  "password": str(data.get("password") or "")})
             try:
-                ok, _code, info = client.request("GetVersion")
+                ok, code, info = client.request("GetVersion")
             finally:
                 client.close()
-            return {"ok": bool(ok), "text": f"OBS {info.get('obsVersion', '')} отвечает, WebSocket {info.get('obsWebSocketVersion', '')}"}
+            if not ok:
+                return {"ok": False, "text": f"OBS отклонил проверку подключения (код {code})."}
+            return {"ok": True, "text": f"OBS {info.get('obsVersion', '')} отвечает, WebSocket {info.get('obsWebSocketVersion', '')}"}
         if kind == "telegram":
             from shelter_core import telegram_bot
             token = str(data.get("token") or "")

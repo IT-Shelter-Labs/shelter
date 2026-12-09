@@ -50,6 +50,8 @@ jobs:
         working-directory: app
       - run: npm run test:i18n
         working-directory: app
+      - run: node --experimental-strip-types --test tests/settingsSave.test.mjs tests/poll.test.mjs tests/commandExamples.test.mjs
+        working-directory: app
       - run: npm ci --ignore-scripts
         working-directory: minecraft
       - run: npm test

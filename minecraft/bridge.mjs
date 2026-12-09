@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquisitionPlan } from './acquire.mjs';
 import { planCraft, matchingItems, itemGroups } from './recipes.mjs';
-import { command, itemCount, Jobs, ownerChat, registryItem } from './game.mjs';
+import { command, itemCount, Jobs, ownerChat, registryItem, TRANSFERS } from './game.mjs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -17,6 +17,7 @@ const { default: mineflayer } = await import('mineflayer');
 const { pathfinder, Movements, goals } = (await import('mineflayer-pathfinder')).default;
 const { GoalNear, GoalFollow, GoalLookAtBlock } = goals;
 const RANGE = 24;
+const MAX_PREPARED_TRANSFER = 64;
 const errors = new Set(['busy', 'bad_command', 'not_ready', 'owner_far', 'owner_absent', 'not_found', 'need_tool',
   'no_recipe', 'not_enough', 'no_space', 'blocked', 'unconfirmed', 'unsafe', 'stopped', 'timeout', 'owner_left', 'respawn',
   'need_logs', 'craft_unconfirmed', 'give_unconfirmed', 'teleport_denied', 'mode_denied', 'place_unconfirmed',
@@ -524,19 +525,23 @@ async function act(request, check) {
     }
     return { done, total: request.actions.length };
   }
+  // Large requests are fulfilled from stock, so a transfer cannot launch a huge acquisition job.
+  if (TRANSFERS.has(request.op) && request.count > MAX_PREPARED_TRANSFER)
+    request = { ...request, op: 'give_stock' };
   if (itemGroups.has(request.item)) {
-    if (['give', 'deliver'].includes(request.op)) {
+    if (TRANSFERS.has(request.op)) {
       const stacks = matchingItems(bot, request.item).map(({ name }) => [name, itemCount(bot, name)]).filter(([, n]) => n);
       if (stacks.reduce((sum, [, n]) => sum + n, 0) >= request.count) {
         let remaining = request.count;
         for (const [item, n] of stacks) {
           const count = Math.min(remaining, n);
-          await act({ op: 'give', item, count }, check);
+          await act({ op: 'give_stock', item, count }, check);
           remaining -= count;
           if (!remaining) break;
         }
         return { item: request.item, count: request.count };
       }
+      if (request.op === 'give_stock') throw Error('not_enough');
     }
     request = { ...request, item: resolveGroup(request) };
   }
@@ -631,14 +636,24 @@ async function act(request, check) {
     if (before < request.count) throw Error('not_enough');
     jobs.active.step = 'transfer';
     await bot.lookAt(owner(3).position.offset(0, 0.6, 0));
-    check();
-    owner(3);
-    await bot.toss(item.id, null, request.count);
-    check();
-    await confirmInventory(check, 'give_unconfirmed');
-    const count = before - itemCount(bot, request.item);
-    if (count !== request.count) throw Error('give_unconfirmed');
-    return { count, item: request.item };
+    let remaining = request.count;
+    let stock = before;
+    while (remaining > 0) {
+      check();
+      owner(3);
+      const stack = bot.inventory.items().find(entry => entry.type === item.id);
+      if (!stack || stock < remaining) throw Error('not_enough');
+      const batch = Math.min(remaining, stack.count);
+      await bot.toss(item.id, null, batch);
+      await confirmInventory(check, 'give_unconfirmed');
+      check();
+      const after = itemCount(bot, request.item);
+      if (stock - after !== batch) throw Error('give_unconfirmed');
+      stock = after;
+      remaining -= batch;
+      jobs.active.progress = (request.count - remaining) + '/' + request.count;
+    }
+    return { count: request.count, item: request.item };
   }
   throw Error('bad_command');
 }
@@ -729,7 +744,7 @@ function receive(value) {
       } else {
         if (request.op !== 'follow') jobs.replaceFollow();
         const timeout = request.op === 'guard' ? 0 :
-          ['follow', 'give', 'craft', 'obtain', 'deliver', 'build', 'sequence', 'fish'].includes(request.op) ? 600_000 : 45_000;
+          (TRANSFERS.has(request.op) || ['follow', 'craft', 'obtain', 'build', 'sequence', 'fish'].includes(request.op)) ? 600_000 : 45_000;
         result = { queued: jobs.enqueue(id, request, check => act(request, check), timeout) };
       }
     }

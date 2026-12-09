@@ -137,6 +137,22 @@ class MinecraftCompanionTests(unittest.TestCase):
         self.assertIsNone(model_command("sequence guard | give planks 4"))
         self.assertIsNone(model_command("sequence equip sword 1 | say /op WorldOwner"))
 
+    def test_transfer_accepts_quantities_across_multiple_stacks(self):
+        examples = {"дай мне 64 стейка": 64, "дай мне двести стейков": 200,
+                    "дай мне триста сорок девять стейков": 349,
+                    "дай стейков триста сорок девять": 349, "дай мне 500 стейков": 500,
+                    "дай две тысячи триста четыре стейка": 2304}
+        for phrase, count in examples.items():
+            with self.subTest(phrase=phrase):
+                expected = {"op": "give", "item": "cooked_beef", "count": count}
+                self.assertEqual(parse(phrase), expected)
+                self.assertEqual(model_command(f"give cooked_beef {count}"), expected)
+        self.assertEqual(parse("подготовь и принеси 500 стейков"),
+                         {"op": "deliver", "item": "cooked_beef", "count": 500})
+        self.assertEqual(parse("дай мне 0 стейков")["error"], "transfer_count")
+        self.assertIsNone(model_command("give cooked_beef 9007199254740992"))
+        self.assertIsNone(model_command("mine oak_log 64"))
+
     def test_fabric_response_must_match_request(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

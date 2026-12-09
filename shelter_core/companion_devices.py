@@ -27,7 +27,7 @@ CODE_TTL = 300
 REQUEST_TTL = 600
 
 _lock = threading.Lock()
-_codes = {}            # код -> срок действия
+_codes = {}            # код -> (срок действия, тип устройства)
 _requests = {}         # (устройство, request_id) -> (время, ответ)
 
 
@@ -56,23 +56,33 @@ def _save(data):
             os.unlink(temporary)
 
 
-def pairing_code():
-    """Одноразовый код для нового устройства."""
-    code = f"{secrets.randbelow(1_000_000):06d}"
+def pairing_code(*, kind=None):
+    """Issue a one-time code; a QR phone code cannot be redeemed by Telegram."""
     with _lock:
         now = time.time()
-        for old in [c for c, t in _codes.items() if t < now]:
+        retired = {code for code, (until, scope) in _codes.items() if until <= now or (kind and scope == kind)}
+        for old in retired:
             del _codes[old]
-        _codes[code] = now + CODE_TTL
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        while code in _codes or code in retired:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+        _codes[code] = (now + CODE_TTL, kind)
     return {"code": code, "expires": CODE_TTL}
+
+
+def _claim_code(code, kind):
+    with _lock:
+        until, scope = _codes.get(code, (0, None))
+        if until <= time.time() or (scope is not None and scope != kind):
+            return False
+        del _codes[code]
+        return True
 
 
 def pair(code, name, kind="phone"):
     """Обменять код на ключ устройства. -> (id, ключ) или ValueError."""
     code = str(code or "").strip()
-    with _lock:
-        expires = _codes.pop(code, 0)
-    if expires < time.time():
+    if not _claim_code(code, kind):
         raise ValueError("код неверный или устарел — получите новый в окне Джарвиса")
     token = secrets.token_urlsafe(32)
     device = {"id": "dev_" + secrets.token_hex(4), "name": str(name or "Устройство").strip()[:40] or "Устройство",
@@ -87,9 +97,7 @@ def pair(code, name, kind="phone"):
 def pair_chat(code, chat_id, name):
     """Telegram: «/start 123456» от владельца — запомнить его чат (ключа нет, вход по номеру чата)."""
     code = str(code or "").strip()
-    with _lock:
-        expires = _codes.pop(code, 0)
-    if expires < time.time():
+    if not _claim_code(code, "telegram"):
         raise ValueError("код неверный или устарел")
     device = {"id": "tg_" + secrets.token_hex(4), "name": str(name or "Telegram")[:40], "kind": "telegram",
               "chat": int(chat_id), "hash": "", "created": time.time(), "last_seen": time.time(), "revoked": False}

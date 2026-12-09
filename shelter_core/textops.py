@@ -117,7 +117,7 @@ def capture_selection():
         return _start("selection", text, window)
     from shelter_core import pc
     window = _foreground()
-    if window is None or window.get("process") in ("jarvis", "jarvis-hud"):
+    if window is None or window.get("process") in ("jarvis", "jarvis-hud", "shelter"):
         raise RuntimeError("не вижу окно с выделенным текстом — переключитесь в нужную программу")
     previous = pc.clipboard_text()
     before = _sequence()

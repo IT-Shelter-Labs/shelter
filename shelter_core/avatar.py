@@ -20,6 +20,7 @@ import time
 ROOT = ROOT_DIR
 TOKEN_PATH = os.path.join(ROOT, "secrets", "vtube_studio_token.json")
 DEFAULT_URL = "ws://127.0.0.1:8001"
+INTERACTION_TIMEOUT = 8
 
 
 class AvatarController:
@@ -38,6 +39,7 @@ class AvatarController:
         self._last_tick = 0
         self._motion_until = 0
         self._motion_id = ""
+        self._interaction_until = 0
         self._seated = False
         self._dialogue_visible = False
 
@@ -77,11 +79,13 @@ class AvatarController:
         current = (self.config["mode"], self.config["persona"]["id"], self.config["persona"]["model"])
         if previous != current:
             self._seated = False
+            self._dialogue_visible = False
             from shelter_core import avatar_motion
             from shelter_core import bus
             avatar_motion.BEAT.stop()
             self._motion_until = 0
             self._motion_id = ""
+            self._interaction_until = 0
             bus.publish("avatar_motion", animation="stop")
         self._last_tick = 0
         self.tick(config)
@@ -126,7 +130,7 @@ class AvatarController:
             from shelter_core import avatar_motion
             avatar_motion.BEAT.stop()
             bus.publish("avatar_motion", animation="stop", preserve_seat=self._seated)
-        if self._visible and not self._seated and not self._dialogue_visible and not self.config["persona"]["always"] and time.monotonic() >= self._motion_until:
+        if self._visible and not self._keep_visible():
             self._visible = False
             self._publish("hide")
         from shelter_core import gaming
@@ -135,10 +139,20 @@ class AvatarController:
             self._busy = busy
             self._publish("hide" if busy else "show" if self._visible else "hide")
 
+    def _keep_visible(self):
+        return (self._seated or self._dialogue_visible or self.config["persona"]["always"]
+                or time.monotonic() < max(self._motion_until, self._interaction_until))
+
+    def touch(self, persona_id):
+        """A short lease renewed by pointer capture, even when the mouse is still."""
+        if (self.builtin and self._visible and not self._busy and not self.config["hidden"]
+                and persona_id == self.config["persona"]["id"]):
+            self._interaction_until = time.monotonic() + INTERACTION_TIMEOUT
+
     def hold_motion(self, seconds, motion_id=""):
         self._motion_id = motion_id
         self._motion_until = time.monotonic() + seconds
-        self._visible = self._seated or self._motion_until > time.monotonic() or self._dialogue_visible or self.config["persona"]["always"]
+        self._visible = self._keep_visible()
         if self._visible and not self._busy:
             self._publish("show")
         elif not self._visible:
@@ -156,9 +170,9 @@ class AvatarController:
             self.hold_motion(0)
 
     def hide(self):
-        if self.builtin and not self.config["persona"]["always"]:
+        if self.builtin:
             self._dialogue_visible = False
-            if self._seated or time.monotonic() < self._motion_until:
+            if self._keep_visible():
                 return
             self._visible = False
             self._publish("hide")
@@ -172,6 +186,7 @@ class AvatarController:
         avatar_motion.BEAT.stop()
         self._motion_until = 0
         self._motion_id = ""
+        self._interaction_until = 0
         self._dialogue_visible = False
         self._visible = False
         self._seated = False
@@ -179,12 +194,14 @@ class AvatarController:
         bus.publish("avatar_motion", animation="stop")
         self._publish("hide")
 
-    def start(self, dialogue=True):
+    def start(self, dialogue=True, *, preview=False):
         """Запустить VTube Studio, если путь задан и процесса ещё нет."""
         if not self.enabled or self.config.get("hidden"):
             return False
         if self.builtin:
             self._dialogue_visible = self._dialogue_visible or dialogue
+            if preview:
+                self._interaction_until = max(self._interaction_until, time.monotonic() + INTERACTION_TIMEOUT)
             self._visible = True
             if not self._busy:
                 self._publish("show")

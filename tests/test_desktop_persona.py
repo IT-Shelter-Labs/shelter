@@ -31,6 +31,23 @@ class DesktopCommands(unittest.TestCase):
         self.assertEqual(avatar_motion.movement("переместись по центру"), {"monitor": 0, "position": "center"})
         self.assertIsNone(avatar_motion.movement("не переходи на второй монитор"))
 
+    def test_turn_commands_hold_the_avatar_until_the_renderer_finishes(self):
+        for phrase, turn in {
+            "Повернись ко мне спиной": "turn-back",
+            "Пожалуйста, повернись ко мне левым боком!": "turn-left",
+            "Повернись боком": "turn-right",
+            "Повернись ко мне правым боком": "turn-right",
+            "Повернись ко мне лицом": "turn-front",
+        }.items():
+            self.assertEqual(avatar_motion.command(phrase, {})["animation"], turn)
+        self.assertIsNone(avatar_motion.command("не повернись боком", {}))
+        with patch("shelter_core.avatar.AVATAR") as controller, patch.object(bus, "publish") as publish, patch.object(avatar_motion.BEAT, "stop"):
+            controller.builtin = True
+            avatar_motion.execute({}, '{"action":"turn-back"}')
+            controller.start.assert_called_once_with(dialogue=False)
+            _, token = controller.hold_motion.call_args.args
+            publish.assert_called_once_with("avatar_motion", animation="turn-back", motion_id=token)
+
     def test_long_walk_remains_visible_until_arrival_and_does_not_open_a_dialogue(self):
         with patch("shelter_core.avatar.AVATAR") as controller, patch.object(bus, "publish") as publish, patch.object(avatar_motion.BEAT, "stop"):
             controller.builtin = True

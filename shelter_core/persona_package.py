@@ -153,6 +153,22 @@ def inspect(path):
     return manifest, persona, problems
 
 
+def _publish_import(staging, target):
+    # Windows can briefly lock newly extracted files (e.g. background scanning).
+    # Retry only temporary access/sharing errors; never replace an existing persona.
+    for delay in (0.025, 0.05, 0.10, 0.18, None):
+        try:
+            if os.path.lexists(target):
+                raise FileExistsError(target)
+            os.replace(staging, target)
+            return
+        except PermissionError as error:
+            if (delay is None or os.name != "nt" or
+                    getattr(error, "winerror", None) not in (5, 32, 33) or os.path.lexists(target)):
+                raise
+            time.sleep(delay)
+
+
 def install(path):
     manifest, persona, _ = inspect(path)
     base = re.sub(r"[^a-z0-9_-]", "", str(manifest.get("id") or "persona").lower())[:30] or "persona"
@@ -182,7 +198,7 @@ def install(path):
             raise ValueError("у персонажа нет имени")
         with open(os.path.join(staging, "persona.json"), "w", encoding="utf-8") as f:
             json.dump(persona, f, ensure_ascii=False, indent=2)
-        os.replace(staging, os.path.join(personas.USER_DIR, persona_id))   # атомарно: всё или ничего
+        _publish_import(staging, os.path.join(personas.USER_DIR, persona_id))   # атомарно: всё или ничего
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
