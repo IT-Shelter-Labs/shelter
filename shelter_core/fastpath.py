@@ -11,26 +11,49 @@ import json
 
 from shelter_core import tools
 
-UNITS = (("час", 3600), ("мин", 60), ("сек", 1))
+_INTERVAL = re.compile(
+    r"(?:(полчаса|полминуты)|"
+    r"(?:(\d+(?:[.,]\d+)?|(?!час\b|минут[ау]\b|секунд[ау]\b)[а-я]+(?:\s+[а-я]+){0,2}?)\s*)?"
+    r"(час(?:а|ов)?|мин(?:ут(?:у|ы|а)?)?|сек(?:унд(?:у|ы|а)?)?))\b")
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
           "сентября", "октября", "ноября", "декабря"]
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
 
-def duration(text):
-    """«пять минут», «полчаса», «1 час 20 минут», «90 секунд» -> секунды или None."""
-    text = text.lower()
-    if "полчаса" in text:
-        return 1800
-    if "полтора часа" in text:
-        return 5400
+def _interval_prefix(text):
+    """Consume whole number/unit pairs, leaving the reminder label untouched."""
     total = 0
-    for chunk in re.split(r"(?<=[а-я])\s+(?=\d|[а-я]+\s+(?:час|мин|сек))", text):
-        unit = next((seconds for word, seconds in UNITS if word in chunk), None)
-        value = tools.number(chunk)
-        if unit and value:
-            total += value * unit
-    return total or None
+    rest = text.lower().strip().replace("ё", "е")
+    while rest:
+        part = re.sub(r"^,?\s*(?:и\s+)?", "", rest) if total else rest
+        match = _INTERVAL.match(part)
+        if not match:
+            break
+        half, amount, unit = match.groups()
+        if half:
+            seconds = 1800 if half == "полчаса" else 30
+        else:
+            if not amount:
+                if unit not in ("час", "минуту", "минута", "секунду", "секунда"):
+                    break
+                value = 1
+            elif amount in ("полтора", "полторы"):
+                value = 1.5
+            elif amount in ("половина", "половину"):
+                value = 0.5
+            else:
+                value = tools.number_exact(amount)
+                if not value or value < 0 or value > 1_000_000 or amount in ("полностью", "максимум", "минимум"):
+                    break
+            seconds = value * (3600 if unit.startswith("час") else 60 if unit.startswith("мин") else 1)
+        total += seconds
+        rest = part[match.end():].lstrip()
+    return total or None, rest.lstrip(", ")
+
+
+def duration(text):
+    seconds, rest = _interval_prefix(text)
+    return seconds if not rest else None
 
 
 def plan(question, config):
@@ -188,14 +211,15 @@ def handle(question, config, run_tool=None, dry=False):
         return invoke("pc", "cancel", "Выключение отменено, сэр.")
     match = re.fullmatch(r"(выключи|перезагрузи) компьютер(?: через (.+))?", q)
     if match:
+        delay = duration(match[2]) if match[2] else 60
+        if not delay:
+            return "Не понял интервал. Уточните время, например «через пять минут».", False
         return invoke("pc", ("shutdown" if match[1] == "выключи" else "restart")
-                      + " | " + str(duration(match[2]) if match[2] else 60), "Готово, сэр.")
-    match = re.fullmatch(r"напомни через (.+?) (.+)", q)
-    if match:
-        # Split at a time unit, keeping the complete reminder label.
-        timed = re.match(r"(.+?(?:секунд\w*|минут\w*|час\w*))\s+(.+)", q.removeprefix("напомни через "))
-        if timed and duration(timed[1]):
-            return invoke("timer", f"{duration(timed[1])} | {timed[2]}", "Напомню, сэр.")
+                      + " | " + str(delay), "Готово, сэр.")
+    if q.startswith("напомни через "):
+        seconds, label = _interval_prefix(q.removeprefix("напомни через "))
+        if seconds and label:
+            return invoke("timer", f"{seconds} | {label}", "Напомню, сэр.")
     # Текст в любой программе: «исправь выделенное», «переведи это», «вставь».
     match = re.fullmatch(r"(исправь|переведи|сократи|объясни|подготовь ответ|ответь|прочитай)(?: на)? (?:выделенное|выделенный текст|это|выделение)(?: вслух)?", q)
     if match:

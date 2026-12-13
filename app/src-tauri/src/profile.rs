@@ -35,7 +35,7 @@ fn archive(root: &Path) -> std::io::Result<Option<PathBuf>> {
         .unwrap_or_default()
         .as_millis();
     let backup = root.join(format!("profile-backup-{timestamp}"));
-    let mut directory = fs::DirBuilder::new();
+    let directory = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

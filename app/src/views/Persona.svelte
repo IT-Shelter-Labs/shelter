@@ -397,8 +397,8 @@
     <Setting title={uiText("Клики проходят насквозь")} hint={uiText("Можно нажимать на окна под персонажем. Чтобы перетаскивать персонажа, выключите этот переключатель. Прозрачная область всегда пропускает клики")}>
       <Toggle checked={get("ui.avatar.click_through", false)} onchange={(v) => windowOption("click_through", v)} />
     </Setting>
-    <Setting title={uiText("Прятать в игре и полноэкранных приложениях")} hint={uiText("Разговор продолжится. После выхода из игры персонаж вернётся, если ещё должен быть виден")}>
-      <Toggle checked={get("ui.avatar.hide_busy", true)} onchange={(v) => windowOption("hide_busy", v)} />
+    <Setting title={uiText("Прятать в игре и полноэкранных приложениях")} hint={uiText("По умолчанию персонаж остаётся на свободном мониторе. Если все экраны заняты, в углу появится миниатюра. Включите, чтобы полностью скрывать персонажа.")}>
+      <Toggle checked={get("ui.avatar.hide_busy", false)} onchange={(v) => windowOption("hide_busy", v)} />
     </Setting>
   </div>
 

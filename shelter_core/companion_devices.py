@@ -35,13 +35,26 @@ def _hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _load():
+def _load(*, for_update=False):
     try:
         with open(STORE, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) and isinstance(data.get("devices"), list) else {"devices": []}
-    except (OSError, ValueError):
+        if (not isinstance(data, dict) or not isinstance(data.get("devices"), list)
+                or not isinstance(data.get("legacy_revoked", False), bool)
+                or not all(isinstance(d, dict) and isinstance(d.get("id"), str)
+                           and isinstance(d.get("revoked"), bool)
+                           and isinstance(d.get("hash"), str) and d["hash"].isascii()
+                           and isinstance(d.get("last_seen", 0), (int, float))
+                           for d in data["devices"])):
+            raise ValueError("invalid device list")
+        return data
+    except FileNotFoundError:
         return {"devices": []}
+    except (OSError, ValueError) as error:
+        # Unreadable is not a fresh profile. Preserve revocations and the original file.
+        if for_update:
+            raise ValueError("Не удалось прочитать список устройств. Проверьте data/companion_devices.json.") from error
+        return {"devices": [], "legacy_revoked": True}
 
 
 def _save(data):
@@ -88,7 +101,7 @@ def pair(code, name, kind="phone"):
     device = {"id": "dev_" + secrets.token_hex(4), "name": str(name or "Устройство").strip()[:40] or "Устройство",
               "kind": kind, "hash": _hash(token), "created": time.time(), "last_seen": time.time(), "revoked": False}
     with _lock:
-        data = _load()
+        data = _load(for_update=True)
         data["devices"].append(device)
         _save(data)
     return device["id"], token
@@ -102,7 +115,7 @@ def pair_chat(code, chat_id, name):
     device = {"id": "tg_" + secrets.token_hex(4), "name": str(name or "Telegram")[:40], "kind": "telegram",
               "chat": int(chat_id), "hash": "", "created": time.time(), "last_seen": time.time(), "revoked": False}
     with _lock:
-        data = _load()
+        data = _load(for_update=True)
         data["devices"] = [d for d in data["devices"] if d.get("chat") != int(chat_id)] + [device]
         _save(data)
     return device["id"]
@@ -118,7 +131,7 @@ def chat_device(chat_id):
 
 def verify(token, legacy=""):
     """Ключ -> устройство (без хэша) или None. Отозванное — None."""
-    if not token:
+    if not isinstance(token, str) or not token or not token.isascii():
         return None
     digest = _hash(token)
     with _lock:
@@ -146,7 +159,7 @@ def devices():
 
 def revoke(device_id):
     with _lock:
-        data = _load()
+        data = _load(for_update=True)
         if device_id == "legacy":
             data["legacy_revoked"] = True
         else:
@@ -164,14 +177,24 @@ def remember(device_id, request_id, run):
     if not request_id:
         return run(), False
     key = (device_id, str(request_id)[:80])
-    now = time.time()
+    now = time.monotonic()
     with _lock:
         for old in [k for k, (t, _) in _requests.items() if now - t > REQUEST_TTL]:
             del _requests[old]
         if key in _requests:
-            return _requests[key][1], True
+            result = _requests[key][1]
+            if isinstance(result, ValueError):
+                raise ValueError(str(result))
+            return result, True
         _requests[key] = (now, {"accepted": True, "pending": True})
-    result = run()
+    try:
+        result = run()
+    except Exception as error:
+        # Don't retry a potentially partial action or retain its traceback.
+        reason = str(error) if isinstance(error, (ValueError, TypeError, IndexError, KeyError)) else "Ошибка выполнения команды"
+        with _lock:
+            _requests[key] = (time.monotonic(), ValueError(reason))
+        raise
     with _lock:
-        _requests[key] = (now, result)
+        _requests[key] = (time.monotonic(), result)
     return result, False

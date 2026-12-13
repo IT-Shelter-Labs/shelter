@@ -28,4 +28,15 @@ class DeviceCommandTest {
         assertNull(DeviceCommandParser.parse("в этом смешном ролике много лайков", videoForeground = true))
         assertEquals(DeviceCommand.StopHandsFree, DeviceCommandParser.parse("Стоп", videoForeground = true))
     }
+
+    @Test fun handsFreeCannotExecuteUnrelatedPhoneCommandsOrActOutsideTheFeed() {
+        for (phrase in listOf("выключи звук", "громкость 90", "открой Telegram", "яркость 0", "hands free")) {
+            assertNull(DeviceCommandParser.handsFree(phrase, true))
+        }
+        assertNull(DeviceCommandParser.handsFree("лайк в тиктоке", false))
+        assertNull(DeviceCommandParser.handsFree("дальше", false))
+        assertEquals(DeviceCommand.StopHandsFree, DeviceCommandParser.handsFree("стоп", false))
+        assertEquals(DeviceCommand.TikTok(VideoAction.NEXT), DeviceCommandParser.handsFree("дальше", true))
+        assertEquals(DeviceCommand.TikTok(VideoAction.PREVIOUS), DeviceCommandParser.handsFree("previous", true))
+    }
 }

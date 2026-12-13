@@ -10,7 +10,6 @@ internal class MobileCommands(private val history: History) {
     fun answer(question: String): String? {
         val query = question.lowercase().replace('ё', 'е').trim().trimEnd('.', '?', '!')
         val english = query.none { it in 'а'..'я' }
-        val locale = Locale.forLanguageTag(if (english) "en-US" else "ru-RU")
         remember.matchEntire(question.trim())?.let {
             val fact = it.groupValues[1].replace(Regex("^(?:что|that)\\s+", RegexOption.IGNORE_CASE), "").trim()
             if (fact.isBlank()) return if (english) "What should I remember?" else "Что именно запомнить?"
@@ -22,6 +21,12 @@ internal class MobileCommands(private val history: History) {
                 if (english) "There are no saved facts yet." else "Пока нет сохранённых фактов."
             }
         }
+        return clock(question)
+    }
+
+    fun clock(question: String): String? {
+        val query = question.lowercase().replace('ё', 'е').trim().trimEnd('.', '?', '!')
+        val locale = Locale.forLanguageTag(if (query.none { it in 'а'..'я' }) "en-US" else "ru-RU")
         val format = when (query) {
             "который час", "сколько времени", "время", "what time is it" -> "HH:mm"
             "какая сегодня дата", "какое сегодня число", "what is today’s date", "what is today's date" -> "d MMMM yyyy"

@@ -152,6 +152,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(facts[0]['id'],ident)
 
     def test_mobile_capabilities_require_authentication_and_have_no_keys(self):
+        self.enterContext(patch.object(companion.devices, "STORE", Path(self.tmp.name) / "devices.json"))
         config={'companion':{'enabled':True,'host':'127.0.0.1','port':0}}
         with patch.object(companion,'_token',return_value='fixture-token'):
             server=companion.CompanionServer(config,queue.Queue());server.start()

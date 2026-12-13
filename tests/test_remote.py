@@ -51,6 +51,26 @@ class Pairing(Sandbox):
         devices.revoke("legacy")
         self.assertIsNone(devices.verify("old", legacy="old"))
 
+    def test_unreadable_store_cannot_enable_legacy_access_or_be_overwritten(self):
+        for content in ('{', '{}', '{"devices":[null]}', '{"devices":[],"legacy_revoked":0}'):
+            with self.subTest(content=content):
+                Path(devices.STORE).write_text(content, encoding="utf-8")
+                self.assertIsNone(devices.verify("old", legacy="old"))
+                self.assertIsNone(devices.chat_device(123))
+                with self.assertRaises(ValueError):
+                    devices.pair(devices.pairing_code()["code"], "Phone")
+                self.assertEqual(Path(devices.STORE).read_text(encoding="utf-8"), content)
+
+    def test_rejected_request_is_never_reported_as_pending(self):
+        calls = []
+        def reject():
+            calls.append(1)
+            raise ValueError("invalid command")
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "invalid command"):
+                devices.remember("dev", "bad", reject)
+        self.assertEqual(calls, [1])
+
     def test_repeated_request_runs_once(self):
         calls = []
         first, repeated1 = devices.remember("dev", "req-1", lambda: calls.append(1) or {"accepted": True})

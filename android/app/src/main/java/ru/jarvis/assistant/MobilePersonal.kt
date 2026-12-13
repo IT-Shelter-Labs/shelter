@@ -56,10 +56,12 @@ internal class MobilePersonal(private val context: Context, private val chat: Mo
 
     suspend fun request(op: String, id: String = "", instruction: String = "", after: Long = 0): JSONObject =
         withContext(Dispatchers.IO) {
-            require(chat.base.isNotBlank() && chat.token.isNotBlank()) { "Подключите компьютер в приложении." }
+            val address = chat.base
+            val key = chat.tokenFor(address)
+            require(address.isNotBlank() && key.isNotBlank()) { "Подключите компьютер в приложении." }
             val body = JSONObject().put("op", op).put("id", id).put("instruction", instruction)
             if (after > 0) body.put("after", after)
-            transport.json(chat.base, "/api/personal", chat.token, body, chat.lan)
+            transport.json(address, "/api/personal", key, body, chat.lan)
         }
 
     suspend fun answer(op: String): String {

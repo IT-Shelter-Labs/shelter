@@ -4,6 +4,11 @@ import { VRMLoaderPlugin, VRMUtils, type VRM } from "@pixiv/three-vrm";
 import { VRMAnimationLoaderPlugin, VRMLookAtQuaternionProxy, createVRMAnimationClip } from "@pixiv/three-vrm-animation";
 import { RigMotion } from "../src/avatar/motion";
 import { AvatarPhysics } from "../src/avatar/physics";
+import { Articulation } from "../src/avatar/articulation";
+import { HairMotion } from "../src/avatar/hairMotion";
+import { GarmentMotion } from "../src/avatar/garment";
+import { tailoredIdle } from "../src/avatar/locomotion";
+import { repairFacialSkinning } from "../src/avatar/rigCompatibility";
 import { OpenAniPlayback } from "../src/avatar/openaniPlayback";
 import { openAniClip } from "../src/avatar/openani";
 import yuki from "../../personas/anime/appearance.vrm?url";
@@ -28,7 +33,7 @@ const host = window as Window & {
   shelterReady?: boolean;
   shelterFailed?: boolean;
   shelterPhase?: (phase: Phase, facing?: number) => void;
-  shelterVisible?: (visible: boolean, motion: boolean) => void;
+  shelterVisible?: (visible: boolean, motion: boolean, economy?: boolean) => void;
   shelterWave?: (x?: number, y?: number) => void;
   shelterDisplace?: (x: number, y: number) => void;
   shelterHeart?: () => void;
@@ -50,12 +55,16 @@ async function createViewer() {
   if (!vrm) throw new Error("Missing VRM humanoid");
   VRMUtils.removeUnnecessaryVertices(vrm.scene);
   VRMUtils.combineSkeletons(vrm.scene);
+  repairFacialSkinning(vrm);
   VRMUtils.rotateVRM0(vrm);
   const actor = new THREE.Group();
   actor.add(vrm.scene);
   scene.add(actor);
-  const rig = new RigMotion(vrm.humanoid);
+  const rig = new RigMotion(vrm.humanoid, undefined, tailoredIdle(vrm));
   const physics = new AvatarPhysics(vrm.humanoid);
+  const mouth = new Articulation(vrm);
+  const hair = new HairMotion(vrm);
+  const garment = new GarmentMotion(vrm);
   rig.apply(0);
   vrm.update(0);
   const box = new THREE.Box3().setFromObject(vrm.scene);
@@ -109,17 +118,20 @@ async function createViewer() {
   };
   let visible = true;
   let animate = true;
-  let timer = 0;
+  let economy = false;
+  let deadline = 0;
   let last = 0;
   let request = 0;
-  const face = vrm.expressionManager;
+  const face = mouth.manager;
+  const vowels = [0, 0, 0, 0, 0];
 
   const draw = (timestamp: number) => {
-    const dt = last ? Math.min((timestamp - last) / 1000, .1) : 1 / 30;
+    const resumed = !last || timestamp - last > 500;
+    const dt = resumed ? 1 / fps : Math.min((timestamp - last) / 1000, .1);
     last = timestamp;
     const now = timestamp / 1000;
     const moving = movable && (drag?.travel ?? 0) >= 5;
-    const activeMotion = animate && (!overlay || phase !== "idle" || action?.isRunning() || generated);
+    const activeMotion = animate && (!(overlay || economy) || phase !== "idle" || action?.isRunning() || generated);
     physics.restoreHead();
     if (!action?.isRunning()) rig.apply(activeMotion ? now : 0, activeMotion ? 0.7 : 0, moving ? "walking" : phase, dt);
     else mixer.update(dt);
@@ -128,29 +140,35 @@ async function createViewer() {
     actor.rotation.set(physics.pitch, yaw + (phase === "walking" && animate ? (overlay ? facing * .9 : .35) : 0),
       physics.roll, "YXZ");
     face?.setValue("blink", activeMotion ? Math.max(0, 1 - Math.abs((now % 4.1) - 0.14) * 9) : 0);
-    face?.setValue("aa", phase === "speaking" && animate ? 0.13 + Math.abs(Math.sin(now * 14)) * 0.24 : 0);
+    vowels[0] = phase === "speaking" && animate ? .12 + Math.abs(Math.sin(now * 14)) * .32 : 0;
+    vowels[2] = phase === "speaking" && animate ? Math.max(0, Math.sin(now * 8)) * .18 : 0;
+    mouth.apply(vowels, dt);
+    if (resumed) { actor.updateMatrixWorld(true); vrm.springBoneManager?.reset(); }
     vrm.update(dt);
+    hair.update(dt, actor, 1, 1, physicsEnabled && animate, resumed);
+    garment.update(dt, 1, 1, 1, physicsEnabled && animate, resumed);
+    mouth.sync();
     renderer.render(scene, camera);
   };
   const tick = (timestamp: number) => {
     request = 0;
     if (!visible || document.hidden) { last = 0; return; }
+    if (timestamp + 1 < deadline) { schedule(); return; }
     draw(timestamp);
-    const idle = phase === "idle" && !action?.isRunning() && !generated;
-    if (animate && (!overlay || !idle || physics.active)) {
-      timer = window.setTimeout(schedule, idle && !physics.active ? 95 : Math.max(0, 1000 / fps - 16));
-    }
-    else last = 0;
+    const idle = phase === "idle" && !action?.isRunning() && !generated && !physics.active && !drag;
+    if (animate && (!(overlay || economy) || !idle || mouth.amount > .001)) {
+      const interval = 1000 / fps;
+      deadline = timestamp - deadline >= interval ? timestamp + interval : deadline + interval;
+      schedule();
+    } else { last = deadline = 0; }
   };
   function schedule() {
-    clearTimeout(timer);
     if (!request && visible && !document.hidden) request = requestAnimationFrame(tick);
   }
   const pause = () => {
-    clearTimeout(timer);
     cancelAnimationFrame(request);
     request = 0;
-    last = 0;
+    last = deadline = 0;
   };
   const selectClip = (matcher: RegExp, loop: boolean) => {
     const clip = [...clips.entries()].find(([name]) => matcher.test(name))?.[1];
@@ -204,7 +222,8 @@ async function createViewer() {
     }).catch(error => console.warn("OpenANI-1 motion failed", error));
   };
   host.shelterHeart = () => host.shelterMotion?.("heart");
-  host.shelterVisible = (value, motion) => {
+  host.shelterVisible = (value, motion, savePower = false) => {
+    economy = savePower;
     visible = value;
     animate = motion;
     if (!motion) { action?.stop(); stopGenerated(); }
@@ -216,8 +235,7 @@ async function createViewer() {
     const width = Math.max(1, canvas.clientWidth);
     const height = Math.max(1, canvas.clientHeight);
     const ratio = Math.min(devicePixelRatio, overlay ? 1.6 : 1.8, (overlay ? 400 : 680) / Math.max(width, height));
-    renderer.setPixelRatio(ratio);
-    renderer.setSize(width, height, false);
+    renderer.setDrawingBufferSize(width, height, ratio);
     const horizontal = movable ? Math.max(size.x, size.z) * .78 : size.x * .58;
     const view = portrait ? size.y * .34 : Math.max(size.y * (movable ? .78 : .57), horizontal * height / width);
     camera.left = -view * width / height;

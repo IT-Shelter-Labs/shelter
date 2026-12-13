@@ -166,7 +166,7 @@ internal class MobileAvatarView(
     }
     private val selected = model.selected
     private val localModel = model.modelFile(selected)
-    private val fallback: View = if (localModel != null) TextView(context).apply {
+    private val fallback: View = if (selected == "imported") TextView(context).apply {
         text = MobileLabels(context).text("Загружаю 3D…")
         setTextColor(Color.WHITE)
         gravity = android.view.Gravity.CENTER
@@ -298,12 +298,14 @@ internal class MobileAvatarView(
         if (ready) web?.evaluateJavascript("window.shelterPhase?.(" + JSONObject.quote(phase) + ",$facing)", null)
     }
 
-    private fun syncVisibility() {
+    fun refreshPower() = syncVisibility(force = true)
+
+    private fun syncVisibility(force: Boolean = false) {
         if (!ready) return
         val visible = isShown && windowVisibility == VISIBLE && getGlobalVisibleRect(android.graphics.Rect())
-        if (rendering == visible) return
+        if (!force && rendering == visible) return
         rendering = visible
-        web?.evaluateJavascript("window.shelterVisible?.($visible," + (model.animations && ValueAnimator.areAnimatorsEnabled()) + ")", null)
+        web?.evaluateJavascript("window.shelterVisible?.($visible," + (model.animations && ValueAnimator.areAnimatorsEnabled()) + "," + CompanionOverlay.economy(context) + ")", null)
         if (visible) web?.onResume() else web?.onPause()
     }
 

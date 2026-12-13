@@ -12,6 +12,25 @@ export function destination(rect: Rect, position: string, width: number, height:
   };
 }
 
+export type ScreenRect = Rect & { center?: [number, number] };
+
+export function contains(r: Rect, p: Point) {
+  return p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
+}
+
+/** The desktop may have gaps. Only place the actor inside a real work area. */
+export function presentation(screens: ScreenRect[], occupied: number[][], home: Point) {
+  const matches = (s: ScreenRect, p: number[]) => s.center?.[0] === p[0] && s.center?.[1] === p[1];
+  const free = screens.filter(s => !occupied.some(p => matches(s, p)));
+  if (free.length === screens.length) return null;
+  const current = free.find(s => contains(s, home));
+  const target = current ?? free[0] ?? screens.find(s => matches(s, occupied[0])) ?? screens[0];
+  return { target, compact: !free.length, stay: !!current };
+}
+
+export const MINI_WIDTH = 128;
+export const MINI_HEIGHT = 148;
+
 export class Travel {
   point: Point;
   private from: Point;

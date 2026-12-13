@@ -936,6 +936,11 @@ def find_command(text, commands):
     from shelter_core import browser_episode
     from shelter_core import minecraft_intents
     from shelter_core.minecraft_companion import MINECRAFT
+    from shelter_core import showcase
+    viewer = showcase.VIEWER.snapshot()
+    if showcase.request(text, explicit_only=True) or (
+            viewer and showcase.followup(text, viewer["kind"], viewer["topic"])):
+        return None  # keep the whole request, including words like "пауза" and "видео"
     request = automation_intent.inspect(text)
     if (automation_intent.save_title(text) is not None or request and request.chain or
             browser_episode.matches(text) or minecraft_intents.desktop(text, MINECRAFT.phase == "ready") is not None):

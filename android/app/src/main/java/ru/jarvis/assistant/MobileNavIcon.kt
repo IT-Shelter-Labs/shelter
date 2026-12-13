@@ -7,6 +7,8 @@ import android.widget.ImageView
 internal class MobileNavIcon(context: Context, kind: String, color: Int) : ImageView(context) {
     init {
         setImageResource(when (kind) {
+            "start" -> R.drawable.ic_home
+            "character" -> R.drawable.ic_user_round
             "home" -> R.drawable.ic_message_square_text
             "commands" -> R.drawable.ic_terminal
             "pc" -> R.drawable.ic_monitor

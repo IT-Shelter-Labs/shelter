@@ -5,7 +5,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRMLoaderPlugin, VRMUtils, type VRM } from "@pixiv/three-vrm";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Travel, destination, type Rect, type Point } from "./desktop";
+import { Travel, destination, contains, presentation, MINI_WIDTH, MINI_HEIGHT, type ScreenRect, type Rect, type Point } from "./desktop";
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip, VRMLookAtQuaternionProxy, type VRMAnimation } from "@pixiv/three-vrm-animation";
 import { RigMotion, type Gesture } from "./motion";
 import { Locomotion, tailoredIdle, turnYaw } from "./locomotion";
@@ -62,7 +62,12 @@ const seatHip = new THREE.Vector3();
 const carryHip = new THREE.Vector3();
 scene.add(gaze);
 const travel = new Travel({ x: innerWidth / 2, y: innerHeight - 16 });
-let screens: Rect[] = [{ x: 0, y: 0, width: innerWidth, height: innerHeight }];
+let occupied: number[][] = [];
+let corner = "bottom-right";
+let home: Point | null = null;
+let temporaryScreen: Rect | undefined;
+let compact = false;
+let screens: ScreenRect[] = [{ x: 0, y: 0, width: innerWidth, height: innerHeight }];
 let placed = false;
 let dragging = false;
 let pointerId: number | null = null;
@@ -97,6 +102,8 @@ let modelHeight = 1.6;
 let waistY = 0.8;
 let cropY = 0;
 let modelWidth = 0.6;
+let standingSpan = 0;
+let wideUntil = 0;
 let modelCenter = new THREE.Vector3(0, 0.8, 0);
 const cameraTarget = new THREE.Vector3();
 let rig: RigMotion | null = null;
@@ -304,21 +311,60 @@ window.addEventListener("resize", resize);
 document.addEventListener("visibilitychange", wake);
 resize();
 
+// Automatic moves are temporary. Keep the user's normal anchor separate from
+// both the mini portrait and the alternate monitor, even across hide/show.
+function arrange() {
+  if (!vrm || !placed || !visible) return;
+  const original = home ?? travel.point;
+  const plan = presentation(screens, occupied, original);
+  if (!plan && !home) return;
+  releasePointer();
+  hover = false;
+  previousPosition = null;
+  if (seating?.seated && !plan?.stay) stand();
+  home = plan ? original : null;
+  compact = !!plan?.compact;
+  temporaryScreen = plan?.target;
+  document.body.classList.toggle("mini", compact);
+  backdrop.classList.toggle("mini", compact);
+  backdrop.hidden = !compact && (!look?.scene || look.scene === "transparent");
+  if (!compact) canvas.style.clipPath = "";
+  frame();
+  if (plan) {
+    const r = plan.target;
+    const fits = plan.stay && original.y - actorHeight >= r.y &&
+      original.x - actorWidth / 2 >= r.x && original.x + actorWidth / 2 <= r.x + r.width;
+    travel.drag(fits ? original : destination(r, corner, compact ? MINI_WIDTH : actorWidth,
+      compact ? MINI_HEIGHT : actorHeight));
+  } else {
+    travel.drag(screens.some(r => contains(r, original)) ? original :
+      destination(screens[0], "bottom-right", actorWidth, actorHeight));
+  }
+  frame();
+  wake();
+}
+
 function frame(dt = 1) {
   const now = performance.now() / 1000;
   const wasMoving = travel.moving;
   travel.update(now);
   if (wasMoving && !travel.moving) saveAnchor();
-  const cut = options.desktop_framing === "portrait" ? Math.max(waistY, headY - modelHeight * .15) : options.desktop_framing === "waist" ? waistY : 0;
+  const cut = compact ? waistY : options.desktop_framing === "portrait" ? Math.max(waistY, headY - modelHeight * .15) : options.desktop_framing === "waist" ? waistY : 0;
   cropY = dt >= 1 ? cut : cropY + (cut - cropY) * (1 - Math.exp(-Math.max(0, dt) * 9));
   const visibleHeight = Math.max(modelHeight * .2, modelHeight - cropY);
-  const targetScale = Math.min(350 / visibleHeight, 400 / modelWidth) * options.scale;
+  const normalScale = Math.min(350 / visibleHeight, 400 / modelWidth) * options.scale;
+  const targetScale = compact ? (MINI_HEIGHT - 10) / visibleHeight : temporaryScreen
+    ? Math.min(normalScale, Math.max(1, temporaryScreen.height - 48) / visibleHeight,
+        Math.max(1, temporaryScreen.width - 48) / modelWidth)
+    : normalScale;
   const factor = dt >= 1 ? targetScale : actor.scale.x + (targetScale - actor.scale.x) * (1 - Math.exp(-Math.max(0, dt) * 9));
   actorHeight = visibleHeight * factor; actorWidth = modelWidth * factor;
   actor.scale.setScalar(factor);
   springScale?.apply(factor, options.spring_gravity, options.spring_stiffness);
   actor.position.set(travel.point.x, innerHeight - travel.point.y - cropY * factor, 0);
-  if (!backdrop.hidden) {
+  if (compact) {
+    backdrop.style.cssText = `left:${travel.point.x - MINI_WIDTH/2}px;top:${travel.point.y - MINI_HEIGHT}px;width:${MINI_WIDTH}px;height:${MINI_HEIGHT}px`;
+  } else if (!backdrop.hidden) {
     const width = Math.max(actorWidth, actorHeight * .65) + 32;
     backdrop.style.cssText = `left:${travel.point.x - width / 2}px;top:${travel.point.y - actorHeight - 22}px;width:${width}px;height:${actorHeight + 36}px`;
   }
@@ -337,18 +383,18 @@ function frame(dt = 1) {
     gazeTarget.y = innerHeight-travel.point.y+eyeHeight + Math.max(-actorHeight*.25,Math.min(actorHeight*.25,(travel.point.y-eyeHeight)-pointerPoint.y));
   }
   gaze.position.lerp(gazeTarget, dt >= 1 ? 1 : 1 - Math.exp(-Math.max(0, dt) * 9));
-  captions.place(travel.point.x, travel.point.y-actorHeight);
+  captions.place(travel.point.x, travel.point.y-actorHeight, temporaryScreen);
   if (!TAURI) canvas.dataset.actor = JSON.stringify({ ...travel.point, scale: factor, yaw, speed: travel.speed });
 }
 
 function saveAnchor() {
-  if (TAURI) void invoke("avatar_anchor", travel.point).catch(() => {});
+  if (TAURI && !home) void invoke("avatar_anchor", travel.point).catch(() => {});
 }
 
 function place(event: any) {
   if (!vrm) { pendingPlace = event; return; }
   if (Array.isArray(event.screens) && event.screens.length) screens = event.screens;
-  const rect = event.rect ?? screens.find(r => travel.point.x >= r.x && travel.point.x <= r.x + r.width && travel.point.y >= r.y && travel.point.y <= r.y + r.height) ?? screens[0];
+  const rect = temporaryScreen ?? event.rect ?? screens.find(r => travel.point.x >= r.x && travel.point.x <= r.x + r.width && travel.point.y >= r.y && travel.point.y <= r.y + r.height) ?? screens[0];
   stand();
   mixer?.stopAllAction(); mixer = null;
   clearGeneratedMotion();
@@ -359,7 +405,8 @@ function place(event: any) {
   moveId = event.motion_id ?? "";
   // The measured stride scales with the character, including short/small rigs.
   const scale = actor.scale.x;
-  travel.start(destination(rect, event.position ?? "center", actorWidth, actorHeight), performance.now() / 1000,
+  travel.start(destination(rect, event.position ?? "center", compact ? MINI_WIDTH : actorWidth,
+    compact ? MINI_HEIGHT : actorHeight), performance.now() / 1000,
     locomotion ? locomotion.stride * scale / (4 / 3) : 180);
   placed = true;
   wake();
@@ -411,7 +458,7 @@ async function load(path: string) {
     if (version !== loadVersion) { VRMUtils.deepDispose(next.scene); return; }
     VRMUtils.removeUnnecessaryVertices(gltf.scene);
     VRMUtils.combineSkeletons(gltf.scene);
-    const dense = useDenseMeshBudget(next);
+    useDenseMeshBudget(next);
     repairFacialSkinning(next);
     VRMUtils.rotateVRM0(next);                    // старые VRM 0.x смотрят в другую сторону
     // Чёткие текстуры под углом (ткань, волосы): анизотропная фильтрация.
@@ -437,7 +484,7 @@ async function load(path: string) {
     const forward = vrm.meta.metaVersion === "0" ? -1 : 1;
     interaction = new BodyInteraction(vrm.humanoid, forward);
     carry = new CarryPose(vrm.humanoid, forward);
-    bodyHitArea = dense ? new BodyHitArea(vrm) : null;
+    bodyHitArea = new BodyHitArea(vrm);
     appearance = new AvatarAppearance(vrm);
     applyLook(look);
     physicalMotion = new AvatarPhysics(vrm.humanoid);
@@ -471,6 +518,7 @@ async function load(path: string) {
     modelWidth = Math.max(0.1, bounds.max.x - bounds.min.x);
     bounds.getCenter(modelCenter);
     const pivot = vrm.humanoid.getNormalizedBoneNode("hips")!.getWorldPosition(new THREE.Vector3());
+    standingSpan = 2 * Math.max(bounds.max.x - pivot.x, pivot.x - bounds.min.x);
     waistY = Math.max(modelHeight * .25, Math.min(modelHeight * .76, pivot.y - bounds.min.y));
     vrm.scene.position.add(new THREE.Vector3(-pivot.x, -bounds.min.y, -pivot.z));
     locomotion = new Locomotion(vrm, motions.slice(0,7), { fittedClothes, tailoredStance });
@@ -481,6 +529,7 @@ async function load(path: string) {
     if (!placed) { travel.drag(destination(screens[0], PREVIEW || params.has("center") ? "bottom" : "bottom-right", actorWidth, actorHeight)); placed = true; frame(); }
     // Разработка: ?feet=<y> — ступни ниже окна, в кадре крупно голова и корпус (осмотр мимики и позы).
     if (!TAURI && params.get("feet")) { travel.drag({ x: innerWidth / 2, y: Number(params.get("feet")) }); frame(); }
+    arrange();
     if (pendingPlace) { place(pendingPlace); pendingPlace = null; }
     actor.updateMatrixWorld(true);
     vrm.springBoneManager?.reset();
@@ -615,9 +664,17 @@ function setExpression(target: Record<string, number>, dt: number) {
 }
 
 let surface: ReturnType<typeof avatarSurface> | undefined;
-function drawAvatar() {
+function drawAvatar(timestamp: number) {
   const margin = cropY > .001 ? 0 : actorHeight * (seating && seating.weight > .01 ? .9 : .25);
-  const region = avatarSurface(travel.point.x, travel.point.y, actorWidth, actorHeight, margin, devicePixelRatio);
+  // Keep headroom while hair, accessories and spring bones settle. Avoid
+  // reallocating the framebuffer between consecutive pointer events.
+  if (cropY > .001 || accessoryItems.length || Math.abs(actor.rotation.y) > .01 ||
+      mixer || generatedMotion || rig?.gesture !== "stop" || interaction?.active || dragging ||
+      carry?.weight || seating?.weight || travel.moving || turning || physicalMotion?.active) {
+    wideUntil = timestamp + 900;
+  }
+  const region = avatarSurface(travel.point.x, travel.point.y, actorWidth, actorHeight, margin, devicePixelRatio,
+    timestamp < wideUntil ? undefined : standingSpan * actor.scale.x);
   if (!surface || region.width !== surface.width || region.height !== surface.height || region.ratio !== surface.ratio) {
     renderer.setDrawingBufferSize(region.width, region.height, region.ratio);
     canvas.style.width = `${region.width}px`;
@@ -625,6 +682,10 @@ function drawAvatar() {
   }
   if (!surface || region.left !== surface.left || region.top !== surface.top) {
     canvas.style.translate = `${region.left}px ${region.top}px`;
+  }
+  if (compact) {
+    const side = (region.width - MINI_WIDTH) / 2;
+    canvas.style.clipPath = `inset(${region.height - MINI_HEIGHT}px ${side}px 0 round 22px)`;
   }
   surface = region;
   const top = innerHeight - region.top;
@@ -781,7 +842,7 @@ function tick(timestamp: number) {
       return [name, bone ? { position: bone.getWorldPosition(new THREE.Vector3()).toArray(), rotation: bone.quaternion.toArray() } : null];
     })));
   }
-  drawAvatar();
+  drawAvatar(timestamp);
   updateClip(timestamp);
   if (active || animatedIdle || blinkPhase >= 0 || timestamp < settleUntil) {
     scheduleFrame();
@@ -808,6 +869,11 @@ function onEvent(e: any) {
   controls.event(e);
   if (e.kind === "mouth") lips.push({...e,delay:(Number(e.delay)||0)+(options.lip_delay||0)},performance.now()/1000);
   else if (e.kind === "avatar") {
+    const nextOccupied = e.occupied ?? [];
+    const nextCorner = e.corner ?? "bottom-right";
+    const changed = !visible || JSON.stringify(occupied) !== JSON.stringify(nextOccupied) || corner !== nextCorner;
+    occupied = nextOccupied;
+    corner = nextCorner;
     visible = e.state !== "hide";
     if (typeof e.id === "string" && e.id !== avatarPersonaId) {
       releasePointer();
@@ -825,7 +891,8 @@ function onEvent(e: any) {
     }
     if (["idle","listening","thinking","hide"].includes(e.state)) lips.clear();
     if (!visible) { controls.close(); controls.badge.hidden=true; releasePointer(); backdrop.hidden = true; }
-    else if (look?.scene && look.scene !== "transparent") backdrop.hidden = false;
+    else if (compact || look?.scene && look.scene !== "transparent") backdrop.hidden = false;
+    if (changed && !loading) arrange();
     if (e.state && e.state !== "show" && e.state !== "hide" && e.state !== state) { state = e.state; stateSince = performance.now() / 1000; }
     if (Array.isArray(e.options?.accessories)) { accessoryItems=e.options.accessories; void accessories?.set(accessoryItems).then(wake).catch(err=>controls.notice(String(err),false)); }
     if (e.model) load(e.model);
@@ -843,16 +910,9 @@ function onEvent(e: any) {
 }
 
 if (TAURI || PREVIEW || params.has("demo")) {
-  const previewRay = new THREE.Raycaster();
-  const previewCoordinates = new THREE.Vector2();
-  const previewHit = (event: PointerEvent) => {
-    if (bodyHitArea) return bodyHitArea.hit(event.clientX, innerHeight - event.clientY, modelHeight * actor.scale.x);
-    previewRay.setFromCamera(previewCoordinates.set(event.clientX / innerWidth * 2 - 1,
-      1 - event.clientY / innerHeight * 2), camera);
-    return !!vrm && previewRay.intersectObject(vrm.scene, true).some(hit => hit.object.visible);
-  };
   canvas.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || !visible || !vrm || pointerId !== null || (TAURI ? !hover : !previewHit(event))) return;
+    if (event.button !== 0 || !visible || !vrm || pointerId !== null ||
+        !bodyHitArea?.hit(event.clientX, innerHeight - event.clientY, modelHeight * actor.scale.x)) return;
     const height = modelHeight * actor.scale.y;
     const y = innerHeight - event.clientY;
     const grip = carry?.grip(modelHeight, carryHip);
@@ -895,7 +955,10 @@ if (TAURI || PREVIEW || params.has("demo")) {
       physicalMotion?.tapHead(event.clientX / innerWidth, event.clientY / innerHeight, camera,
         innerWidth, innerHeight, modelHeight * actor.scale.x);
     }
-    if (dragging) saveAnchor();
+    if (dragging) {
+      if (temporaryScreen && !contains(temporaryScreen, travel.point)) arrange();
+      saveAnchor();
+    }
     releasePointer();
     reportInteraction(true);
     wake();
@@ -930,7 +993,7 @@ if (TAURI) {
   setInterval(() => {
     if (!visible || document.hidden) return;
     controls.update(travel.point.x, travel.point.y-actorHeight-40, performance.now()/1000, options.reactions);
-    captions.place(travel.point.x, travel.point.y-actorHeight);
+    captions.place(travel.point.x, travel.point.y-actorHeight, temporaryScreen);
   }, 1000);
   // Отключили монитор или поменяли разрешение — персонаж не остаётся за пределами экрана.
   setInterval(async () => {
@@ -939,12 +1002,11 @@ if (TAURI) {
       const layout = await invoke<{ screens: Rect[] }>("avatar_layout");
       if (!layout.screens.length || JSON.stringify(layout.screens) === JSON.stringify(screens)) return;
       screens = layout.screens;
+      if (occupied.length || home) arrange();
       const inside = screens.some(r => travel.point.x >= r.x && travel.point.x <= r.x + r.width && travel.point.y >= r.y && travel.point.y <= r.y + r.height);
       if (!inside) { stand(); travel.drag(destination(screens[0], "bottom-right", actorWidth, actorHeight)); saveAnchor(); wake(); }
     } catch { /* окно ещё не готово */ }
   }, 4000);
-  const ray = new THREE.Raycaster();
-  const rayPoint = new THREE.Vector2();
   let rayFrame = -1;
   let rayLoad = -1;
   let rayTime = -Infinity;
@@ -964,12 +1026,9 @@ if (TAURI) {
         rayTime = now;
         const near = Math.abs(point.x - travel.point.x) < Math.max(actorWidth, actorHeight) &&
                      Math.abs(point.y - (travel.point.y - actorHeight / 2)) < actorHeight;
-        if (near && bodyHitArea) hover = bodyHitArea.hit(point.x, innerHeight - point.y, modelHeight * actor.scale.x);
-        else if (near) {
-          camera.updateMatrixWorld();
-          ray.setFromCamera(rayPoint.set(point.x / innerWidth * 2 - 1, 1 - point.y / innerHeight * 2), camera);
-          hover = ray.intersectObject(vrm.scene, true).length > 0;
-        } else hover = false;
+        const inCard = !compact || (Math.abs(point.x - travel.point.x) <= MINI_WIDTH / 2 &&
+          point.y >= travel.point.y - MINI_HEIGHT && point.y <= travel.point.y);
+        hover = inCard && near && !!bodyHitArea?.hit(point.x, innerHeight - point.y, modelHeight * actor.scale.x);
       }
       if (moved && options.gaze && !dragging) wake();
     } catch { hover = false; } finally { polling = false; }

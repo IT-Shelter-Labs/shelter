@@ -26,9 +26,18 @@ ID=re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 BUILTINS = json.loads((ROOT_PATH / "app/src/lib/builtinModels.json").read_text(encoding="utf-8"))
 
 
+def protocol(cfg):
+    """Use the same wire format for model discovery, chat and tool calls."""
+    name = str(cfg.get("provider", "ollama")).lower()
+    if name == "local":
+        path = urlsplit(str(cfg.get("url") or "")).path.rstrip("/")
+        return "openai" if "v1" in path.split("/") or path.endswith("/chat/completions") else "ollama"
+    return "openai" if name == "lmstudio" else name
+
+
 def endpoint(cfg, operation="chat"):
-    provider=cfg.get('provider','ollama')
-    default='https://api.anthropic.com/v1' if provider=='anthropic' else 'https://api.openai.com/v1' if provider=='openai' else 'http://127.0.0.1:11434'
+    provider = protocol(cfg)
+    default = PRESETS.get(cfg.get("provider"), PRESETS["ollama"])["url"]
     url=str(cfg.get("url") or default).strip()
     parts=urlsplit(url)
     if parts.scheme not in ("http","https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
@@ -36,7 +45,7 @@ def endpoint(cfg, operation="chat"):
     path=parts.path.rstrip("/")
     for suffix in ("/chat/completions","/messages","/models","/api/chat","/api/tags"):
         if path.endswith(suffix):path=path[:-len(suffix)];break
-    if provider=='ollama' or provider=='local' and '/v1' not in parts.path:
+    if provider=='ollama':
         path=path.removesuffix('/v1')
         path=path.removesuffix("/api")+("/api/chat" if operation=="chat" else "/api/tags")
     else:
@@ -76,7 +85,7 @@ def resolve(cfg, role="conversation"):
         if not isinstance(connection,dict):raise ValueError("Подключение модели не найдено: "+str(ident))
         # Credentials and endpoint belong to one connection, never to a route's
         # previous provider or the legacy fallback settings.
-        for key in ('api_key','api_key_env','url','provider','model','share_context'):
+        for key in ('api_key','api_key_env','workspace_id','url','provider','model','share_context'):
             result.pop(key,None)
         result.update(copy.deepcopy(connection));result["connection_id"]=ident
         result.setdefault('api_key_env','')
@@ -121,7 +130,9 @@ def probe(connection):
             raw=response.read(2_000_001)
             if len(raw)>2_000_000:raise ValueError("Слишком большой список моделей")
             data=json.loads(raw)
-        items=data.get("models",data.get("data",[]))
+        items = data.get("models", data.get("data")) if isinstance(data, dict) else None
+        if not isinstance(items, list) or data.get("error"):
+            raise ValueError("Некорректный список моделей")
         models=sorted({str(m.get("name") or m.get("id")) for m in items if isinstance(m,dict) and (m.get("name") or m.get("id"))})
         return {"ok":True,"models":models[:1000]}
     except urllib.error.HTTPError as error:

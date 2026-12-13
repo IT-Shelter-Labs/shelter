@@ -768,6 +768,14 @@ def _answer(config, question, guest=False):
         _resume_dialogue()
         return []
 
+    if not guest and not delivery and not game_session and not npc_session:
+        from shelter_core.showcase import VIEWER
+        reply = VIEWER.answer(question, config, explicit_only=True)
+        if reply is not None:
+            if VIEWER.snapshot():
+                close_hud()
+            return finish_local(reply)
+
     from shelter_core import personal_services
     personal = personal_services.command(question)
     if personal:
@@ -917,6 +925,15 @@ def _answer(config, question, guest=False):
         else:
             voice.inject(command, question)
         return []
+    # Give commands, private services and custom gestures priority over a plain «покажи …».
+    if not guest and not delivery and not desktop_request and not game_session and not npc_session:
+        from shelter_core import avatar_motion, personas, showcase
+        if showcase.request(question) and not avatar_motion.command(question, personas.active()):
+            reply = showcase.VIEWER.answer(question, config)
+            if reply is not None:
+                if showcase.VIEWER.snapshot():
+                    close_hud()
+                return finish_local(reply)
     if not guest and not delivery and not desktop_request:
         from shelter_core import implicit_intent
         suggestion = implicit_intent.suggest(question, config, game_session=game_session)
@@ -1110,8 +1127,13 @@ def _answer(config, question, guest=False):
             bus.publish("error", text=f"Языковая модель: {value}")
             tasks.fail(value)
             if not spoken:
-                yield ("Нейросеть сейчас не отвечает, сэр: похоже, видеокарта занята. Попробуйте ещё раз чуть позже."
-                       if "видеокарта" in str(value) or "timed out" in str(value) else "Языковая модель не отвечает, сэр.")
+                # Only speak local diagnostics. A provider's raw error may include private data.
+                if str(value).startswith(("Сервер модели ответил HTTP ", "Достигнут лимит сервиса.",
+                                          "Сервис отклонил доступ.", "Модель не вернула текст.",
+                                          "Нет ответа от сервера модели.")):
+                    yield str(value)
+                else:
+                    yield "Языковая модель не отвечает, сэр."
 
     def speak():
         voice.speak_stream(sentences())
@@ -1141,11 +1163,14 @@ def patient(stream, token):
     """Ответ модели — в отдельном потоке, чтобы Джарвис не молчал, пока она
     загружается или видеокарта занята (другая нейросеть, игра, видео)."""
     box = queue.Queue()
+    # A timeout must stop the producer too: late tool calls must never run.
+    worker = tasks.Token(parent=token)
 
     def pump():
-        with tasks.scope(token):
+        with tasks.scope(worker):
             try:
                 for item in stream:
+                    worker.check()
                     box.put(item)
             except tasks.Cancelled:
                 pass
@@ -1166,7 +1191,8 @@ def patient(stream, token):
                 hinted = True
                 yield "hint", "Секунду, сэр, нейросеть ещё загружается."
             if first and waited > LLM_GIVE_UP_AFTER:
-                yield "error", "нейросеть не ответила за полторы минуты — видеокарта занята"
+                worker.cancel()
+                yield "error", "Нет ответа от сервера модели. Проверьте подключение или запуск локальной модели."
                 return
             continue
         if item is None:
@@ -1486,6 +1512,7 @@ def core_status(config, cap):
     from shelter_core import asr
     from shelter_core import control as control_module
     from shelter_core import llm_connections
+    display = gaming.display(config)
     voice_status = neural.status() if voice.ENGINE == "clone" else None
     if voice_status and voice.CLONE_REF.get("skip_clone"):
         voice_status = {"phase": "error", "reason": "reference"}
@@ -1513,7 +1540,8 @@ def core_status(config, cap):
                  if getattr(cap, "echo", None) is not None else None),
         "llm": {"enabled": bool(llm_cfg.get("enabled")), "model": llm_cfg.get("model", ""),
                 "provider": llm_cfg.get("provider", "ollama")},
-        "in_game": gaming.busy(config),
+        "in_game": display.in_game,
+        "fullscreen": bool(display.fullscreen),
         "mic": mic,
         "wake_word": ((config.get("wake") or {}).get("words") or ["джарвис"])[0],
         "workers": dict(WORKERS),

@@ -6,25 +6,24 @@ export function createSettingsSave(
   delay = 250,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let needsReload = false;
+  let liveRevision = 0;
+  let appliedRevision = 0;
 
   async function flush(reloadAfterSave = true) {
     clearTimeout(timer);
-    const requestedReload = needsReload;
-    needsReload = false;
-    try {
-      await persist();
-    } catch (error) {
-      // A later successful save includes the same settings snapshot changes.
-      needsReload ||= requestedReload;
-      throw error;
+    const revision = liveRevision;
+    await persist();
+    // A later snapshot may already be queued when an earlier write fails.
+    // Only a successful write can consume a live change.
+    if (revision > appliedRevision) {
+      appliedRevision = revision;
+      if (reloadAfterSave) reload();
     }
-    if (requestedReload && reloadAfterSave) reload();
   }
 
   return {
     schedule(live: boolean) {
-      needsReload ||= live;
+      if (live) liveRevision++;
       clearTimeout(timer);
       timer = setTimeout(() => { void flush().catch(reportError); }, delay);
     },

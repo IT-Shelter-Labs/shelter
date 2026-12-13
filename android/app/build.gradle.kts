@@ -9,6 +9,7 @@ val bundleMobileAvatar by tasks.registering(Exec::class) {
     inputs.dir(viewer.resolve("mobile-avatar"))
     inputs.files(fileTree(viewer.resolve("public/animations")) { include("openani-*.vrma") })
     inputs.file(viewer.resolve("../shelter_core/avatar_catalog.json"))
+    inputs.dir(viewer.resolve("public/avatar-portraits"))
     inputs.file(rootProject.file("NOTICE.lucide"))
     inputs.files(viewer.resolve("vite.mobile-avatar.config.ts"), viewer.resolve("package-lock.json"),
         fileTree(viewer.resolve("src/avatar")) { include("*.ts") },
@@ -30,6 +31,9 @@ val bundleMobileAvatar by tasks.registering(Exec::class) {
         rootProject.file("NOTICE.lucide").copyTo(avatarAssets.get().file("NOTICE.lucide").asFile, overwrite = true)
         val portraits = avatarAssets.get().dir("mobile-portraits").asFile
         portraits.mkdirs()
+        viewer.resolve("public/avatar-portraits").listFiles()?.filter { it.extension == "png" }?.forEach {
+            it.copyTo(portraits.resolve(it.name), overwrite = true)
+        }
         for (notice in listOf("OPENANIMATES-LICENSE.txt", "OPENANI-1-LICENSE.txt", "OPENANI-1-NOTICE.txt")) {
             viewer.resolve("public/animations/$notice")
                 .copyTo(avatarAssets.get().file(notice).asFile, overwrite = true)
@@ -48,8 +52,8 @@ android {
         applicationId = "ru.jarvis.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.0-alpha.11"
+        versionCode = 7
+        versionName = "0.1.0-alpha.12"
         resValue("string", "app_name", "Shelter")
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

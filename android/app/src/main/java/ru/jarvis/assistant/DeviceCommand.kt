@@ -40,6 +40,16 @@ internal object DeviceCommandParser {
     )
     private val explicitVideo = Regex("(?:^| )(?:в |in )?(?:тик токе|тиктоке|тик ток|тикток|tiktok)(?: |$)")
 
+    // Only a deliberate wake invocation may control the phone outside video mode.
+    fun handsFree(raw: String, videoForeground: Boolean): DeviceCommand? {
+        val command = parse(raw, videoForeground)
+        return when {
+            command == DeviceCommand.StopHandsFree -> command
+            videoForeground && command is DeviceCommand.TikTok -> command
+            else -> null
+        }
+    }
+
     fun parse(raw: String, videoForeground: Boolean = false): DeviceCommand? {
         val query = commandWords(raw).removePrefix("джарвис ").removePrefix("jarvis ").removePrefix("jar vis ")
         if (query in setOf("стоп", "останови управление", "выключи непрерывное управление", "stop", "stop hands free")) return DeviceCommand.StopHandsFree

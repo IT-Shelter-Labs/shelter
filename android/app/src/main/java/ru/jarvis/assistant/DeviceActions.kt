@@ -115,6 +115,7 @@ internal class DeviceActions(
         val app = apps.firstOrNull { it.activityInfo.packageName == standardPackage } ?: apps.singleOrNull()
         if (app == null) return "Есть несколько приложений с таким названием. Откройте нужное вручную."
         val intent = launcher.setClassName(app.activityInfo.packageName, app.activityInfo.name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         val title = app.loadLabel(pm).toString()
         return if (open(intent, title)) labels.text("Открываю") + " · $title" else "Android не смог открыть приложение."
     }

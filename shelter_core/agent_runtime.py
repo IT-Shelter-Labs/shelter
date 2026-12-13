@@ -198,8 +198,8 @@ def turn(messages, specs, cfg, timeout):
     from shelter_core import llm_connections
     messages=context_engine.bound_messages(messages,cfg,specs)
     messages=[{k:v for k,v in m.items() if not k.startswith('_')} for m in messages]
-    provider = str(cfg.get("provider", "ollama"))
-    ollama = provider=='ollama' or provider=='local' and '/v1' not in cfg.get('url','')
+    provider = llm_connections.protocol(cfg)
+    ollama = provider == "ollama"
     if provider == "anthropic":
         raise Unsupported("Для этого провайдера включите совместимый режим маршрутизации")
     payload = {"model": cfg.get("model", ""), "messages": messages, "stream": False}
@@ -221,8 +221,8 @@ def turn(messages, specs, cfg, timeout):
                 raise
             payload.pop("think", None)
             response = llm._open(url, payload, headers, timeout)
-        with response:
-            data = json.loads(response.read(2_000_000))
+        with llm._response(response):
+            data = llm._checked_event(json.loads(response.read(2_000_000)))
         if ollama:llm.record_usage(data)
     except urllib.error.HTTPError as error:
         if error.code in (400, 422) and specs:
@@ -230,7 +230,7 @@ def turn(messages, specs, cfg, timeout):
         raise
     message = data.get("message") if ollama else (data.get("choices") or [{}])[0].get("message")
     if not isinstance(message, dict):
-        raise RuntimeError(data.get("error") or "Модель вернула пустой ответ")
+        raise RuntimeError("Модель вернула пустой ответ")
     message = {k: v for k, v in message.items() if k in ("role", "content", "tool_calls")}
     message["role"] = "assistant"
     message.setdefault("content", "")

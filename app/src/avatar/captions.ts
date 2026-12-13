@@ -21,9 +21,16 @@ export class CaptionLayout {
     });
     this.observer.observe(root);
   }
-  place(x: number, headY: number) {
-    const p=captionPosition(x,headY,this.width,this.height,innerWidth,innerHeight);
-    const left = Math.round(p.left), top = Math.round(p.top);
+  place(x: number, headY: number, screen?: { x: number; y: number; width: number; height: number }) {
+    const area = screen ?? { x: 0, y: 0, width: innerWidth, height: innerHeight };
+    const p=captionPosition(x-area.x,headY-area.y,this.width,this.height,area.width,area.height);
+    // In a top corner, place text beside the actor instead of over the face.
+    if (screen && headY - area.y < this.height + 20 && area.width > this.width + 112) {
+      const localX = x - area.x;
+      if (localX + 84 + this.width <= area.width) p.left = localX + 76;
+      else if (localX >= this.width + 84) p.left = localX - 76 - this.width;
+    }
+    const left = Math.round(area.x+p.left), top = Math.round(area.y+p.top);
     if (left === this.left && top === this.top) return;
     this.left = left;
     this.top = top;

@@ -26,6 +26,7 @@ import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -71,10 +72,13 @@ class WakeService : Service() {
     @Volatile private var record: AudioRecord? = null
     private var tts: TextToSpeech? = null
     private val ttsReady = CompletableDeferred<Boolean>()
+    private val screenEvents = Channel<Unit>(Channel.CONFLATED)
     private var screenReceiverRegistered = false
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            screenEvents.trySend(Unit)
             when (intent.action) {
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> overlay.onPowerChanged()
                 Intent.ACTION_SCREEN_OFF -> overlay.hide()
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> overlay.refreshScreenState()
             }
@@ -95,6 +99,7 @@ class WakeService : Service() {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             }
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             else registerReceiver(screenReceiver, filter)
@@ -259,7 +264,13 @@ class WakeService : Service() {
                                     report(waiting)
                                 }
                             }
-                            if (pausedForLock) { delay(120); continue }
+                            if (pausedForLock) {
+                                // A signal can arrive between unlocked() and receive(). Keep one pending.
+                                val remaining = if (screenCompanion.value) 60_000L else (sessionEnd - now).coerceAtMost(60_000L)
+                                withTimeoutOrNull(if (screenReceiverRegistered) remaining else 2_000L) { screenEvents.receive() }
+                                nextLockCheck = 0L
+                                continue
+                            }
                             if (startContinuous) {
                                 startContinuous = false
                                 beginContinuous(now)
@@ -279,7 +290,7 @@ class WakeService : Service() {
                                 wake.reset()
                                 report(waiting)
                             }
-                            val count = microphone.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
+                            val count = microphone.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
                             check(count >= 0)
                             if (count < 1) { delay(25); continue }
                             if (russian && continuousUntil != 0L && wake.acceptWaveForm(samples, count)) {
@@ -311,7 +322,9 @@ class WakeService : Service() {
                                     wake.reset()
                                 }
                                 if (question.isNotEmpty()) {
-                                    val device = DeviceCommandParser.parse(question, TikTokVoiceService.foreground())
+                                    val device = if (continuousUntil != 0L) {
+                                        DeviceCommandParser.handsFree(question, TikTokVoiceService.foreground())
+                                    } else DeviceCommandParser.parse(question, TikTokVoiceService.foreground())
                                     if (device == DeviceCommand.EnableHandsFree) {
                                         beginContinuous(now)
                                         continue

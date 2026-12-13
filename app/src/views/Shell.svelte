@@ -8,7 +8,7 @@
   import Palette from "../components/Palette.svelte";
   import DemoBanner from "../components/DemoBanner.svelte";
   import { APP_VERSION } from "../lib/version";
-  import { app, nav, navigate, back, applySettings, get, set, toastError } from "../lib/store.svelte";
+  import { app, nav, navigate, back, applySettings, saveNow, get, set, toastError } from "../lib/store.svelte";
   import { api, on } from "../lib/api";
   import Home from "./Home.svelte";
   // Остальные страницы грузятся при первом открытии: быстрее старт на слабом компьютере.
@@ -22,7 +22,10 @@
   } as const;
   const loaded = new Map<string, Promise<any>>();
   const load = (id: string) => {
-    if (!loaded.has(id)) loaded.set(id, (lazy as any)[id]().then((m: any) => m.default));
+    if (!loaded.has(id)) loaded.set(id, (lazy as any)[id]().then((m: any) => m.default).catch((error: unknown) => {
+      loaded.delete(id);
+      throw error;
+    }));
     return loaded.get(id)!;
   };
 
@@ -64,12 +67,17 @@
     return () => { closed = true; disposers.forEach((f) => f()); window.removeEventListener("keydown", keys); };
   });
 
+  let powerBusy = $state(false);
   async function togglePower() {
+    if (powerBusy || app.applying) return;
+    powerBusy = true;
     try {
       if (app.core?.running) await api.coreStop();
       else await api.coreStart();
     } catch (e) {
       toastError(e);
+    } finally {
+      powerBusy = false;
     }
   }
 </script>
@@ -80,14 +88,14 @@
       <span class="logo" aria-hidden="true"></span>
       <span class="title">Shelter</span>
     </div>
-    <button class="search" onclick={() => (nav.palette = true)} title={uiText("Поиск по настройкам и командам (Ctrl+K)")}>
+    <button class="search" onclick={() => (nav.palette = true)} aria-label={uiText("Найти настройку или команду")} title={uiText("Поиск по настройкам и командам (Ctrl+K)")}>
       <Search size={14} /> <span>{uiText("Найти настройку или команду")}</span> <kbd>Ctrl K</kbd>
     </button>
     {#snippet right()}
       <span class="chip {coreTone}" title={uiText(failed.length ? failed.map(([n, w]) => `${n}: ${w.error}`).join("\n") : "")}>
         <span class="dot"></span>{uiText(coreLabel)}
       </span>
-      <button class="btn ghost icon power" title={uiText(app.core?.running ? "Выключить ассистента" : "Включить ассистента")} aria-label={uiText(app.core?.running ? "Выключить ассистента" : "Включить ассистента")} onclick={togglePower}>
+      <button class="btn ghost icon power" disabled={powerBusy || app.applying} aria-busy={powerBusy} title={uiText(app.core?.running ? "Выключить ассистента" : "Включить ассистента")} aria-label={uiText(app.core?.running ? "Выключить ассистента" : "Включить ассистента")} onclick={togglePower}>
         <Power size={16} />
       </button>
     {/snippet}
@@ -97,7 +105,7 @@
   <div class="body">
     <nav class:collapsed aria-label={uiText("Разделы")}>
       {#each pages as p, i}
-        <button class:active={nav.page === p.id} aria-current={nav.page === p.id ? "page" : undefined}
+        <button class:active={nav.page === p.id} aria-label={uiText(p.title)} aria-current={nav.page === p.id ? "page" : undefined}
                 title={collapsed ? uiText(p.title) : `${uiText(p.hint)} (Alt+${i + 1})`} onclick={() => navigate(p.id)}>
           <p.icon size={18} />
           {#if !collapsed}<span>{uiText(p.title)}</span>{/if}
@@ -118,10 +126,15 @@
       {#if !collapsed}<div class="version dim mono">v{uiText(APP_VERSION)}</div>{/if}
     </nav>
     <main id="shell-content">
-      {#if app.dirty}
+      {#if app.saveError}
+        <div class="apply save-error" role="alert">
+          <span><b>{uiText("Не удалось сохранить настройки.")}</b> {app.saveError}</span>
+          <button class="btn sm" disabled={app.saving} onclick={() => saveNow().catch(toastError)}>{uiText("Сохранить ещё раз")}</button>
+        </div>
+      {:else if app.dirty}
         <div class="apply fade-in" role="status">
-          <span><b>{uiText("Сохранено.")}</b>{uiText(" Чтобы применить ")}{uiText(app.dirtyReasons.join(", ") || "изменения")}{uiText(", перезапустите ассистента (около 10 секунд).")}</span>
-          <button class="btn primary sm" onclick={() => applySettings().catch(toastError)}><RotateCw size={14} />{uiText(" Перезапустить")}</button>
+          <span><b>{uiText(app.saving ? "Сохраняю настройки…" : "Сохранено.")}</b>{uiText(" Чтобы применить ")}{uiText(app.dirtyReasons.join(", ") || "изменения")}{uiText(", перезапустите ассистента (около 10 секунд).")}</span>
+          <button class="btn primary sm" disabled={powerBusy || app.applying} onclick={() => applySettings().catch(toastError)}><RotateCw size={14} />{uiText(app.applying ? "Перезапускаю…" : " Перезапустить")}</button>
         </div>
       {/if}
       {#if nav.history.length && nav.page !== "home"}
@@ -286,12 +299,15 @@
     margin: 0 auto 10px;
   }
   .back { gap: 6px; }
+  .apply span { flex: 1 1 240px; overflow-wrap: anywhere; }
+  .apply.save-error { border-color: var(--bad); }
   .apply {
     max-width: 1060px;
     margin: 0 auto 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 16px;
     padding: 10px 14px;
     border-radius: var(--r-md);

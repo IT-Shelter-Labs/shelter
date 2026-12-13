@@ -84,7 +84,7 @@ class ControlServer:
 
             def _body(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                limit = 1_000_000 if self.path == "/api/scenarios" else 65536
+                limit = 1_000_000 if self.path in ("/api/scenarios", "/api/showcase") else 65536
                 if not 0 <= length <= limit:
                     raise OverflowError("слишком большой запрос")
                 if not length:
@@ -117,6 +117,9 @@ class ControlServer:
                     self._send(200, owner.devices())
                 elif self.path == "/api/audio/level":
                     self._send(200, owner.level())
+                elif self.path == "/api/showcase":
+                    from shelter_core.showcase import VIEWER
+                    self._send(200, VIEWER.snapshot())
                 elif self.path == "/api/avatar/timers":
                     from shelter_core import scheduler
                     self._send(200, {"items": scheduler.timers()})
@@ -146,6 +149,13 @@ class ControlServer:
                 except (ValueError, UnicodeError, OSError) as error:
                     self.close_connection = True
                     self._send(400, {"error": str(error)})
+                    return
+                if self.path == "/api/showcase":
+                    from shelter_core.showcase import VIEWER
+                    try:
+                        self._send(200, VIEWER.control(data))
+                    except ValueError as error:
+                        self._send(400, {"error": str(error)})
                     return
                 if self.path == "/api/scenarios":
                     from shelter_core import scenario_api
@@ -361,6 +371,13 @@ class ControlServer:
                     return
                 if self.path == "/api/media":
                     from shelter_core import media
+                    if data.get("dashboard") is True:
+                        from shelter_core import media_dashboard
+                        try:
+                            self._send(200, media_dashboard.api(data))
+                        except ValueError as error:
+                            self._send(400, {"error": str(error)})
+                        return
                     if data.get("action"):
                         source = data.get("source")
                         if data["action"] not in ("pause","play","next","previous") or not isinstance(source,str) or not 0 < len(source) <= 4096:

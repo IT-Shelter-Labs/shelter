@@ -12,33 +12,37 @@ internal class CompanionStage(context: Context, private val palette: MobileAppea
     private val avatar = MobileAvatar(context)
     private val labels = MobileLabels(context)
     private val viewer = MobileAvatarView(context, avatar, fullFrame = immersive, moveInStage = immersive)
-    private val scene: View = viewer
+    private val scene: View = android.widget.FrameLayout(context).apply {
+        addView(OrbitBackdrop(context, palette.accent), android.widget.FrameLayout.LayoutParams(-1, -1))
+        addView(viewer, android.widget.FrameLayout.LayoutParams(-1, -1))
+    }
     private val phaseLabel = TextView(context).apply {
         textSize = 14f
+        gravity = Gravity.CENTER_HORIZONTAL
         setTextColor(palette.ink)
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
 
     init {
-        orientation = if (immersive) VERTICAL else HORIZONTAL
-        gravity = if (immersive) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
+        orientation = VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
         setPadding(dp(12), dp(10), dp(14), dp(10))
-        background = palette.surface(dp(22).toFloat(), dp(1))
+        background = palette.spotlight(dp(22).toFloat(), dp(1))
         val immersiveHeight = (resources.configuration.screenHeightDp - 265).coerceIn(260, 610)
         addView(scene, if (immersive) LayoutParams(-1, dp(immersiveHeight))
-            else LayoutParams(dp(126), dp(166)))
+            else LayoutParams(-1, dp((resources.configuration.screenHeightDp / 4).coerceIn(150, 260))))
         addView(LinearLayout(context).apply {
             orientation = VERTICAL
-            if (immersive) gravity = Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
             addView(TextView(context).apply {
                 text = labels.text(avatar.name)
+                gravity = Gravity.CENTER_HORIZONTAL
                 textSize = 26f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(palette.ink)
             })
             addView(phaseLabel, LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        }, if (immersive) LayoutParams(-1, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-            else LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(14) })
+        }, LayoutParams(-1, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
     }
 
     fun render(message: String, engaged: Boolean) {
@@ -62,6 +66,8 @@ internal class CompanionStage(context: Context, private val palette: MobileAppea
             scene.layoutParams = params
         }
     }
+
+    fun refreshPower() = viewer.refreshPower()
 
     fun motion(id: String) = viewer.motion(id)
 

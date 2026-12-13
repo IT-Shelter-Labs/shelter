@@ -66,8 +66,17 @@ pub fn dismiss(app: &AppHandle) {
 fn set_visible(window: &WebviewWindow, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
     if let Ok(hwnd) = window.hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
         // Tao's ShowWindow(SW_SHOW) can activate the window even with WS_EX_NOACTIVATE.
-        unsafe { let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }); }
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if visible {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
     }
 }
 
@@ -320,7 +329,10 @@ pub fn layout(app: &AppHandle) -> Result<Value, String> {
     });
     let screens: Vec<Value> = monitors.iter().enumerate().map(|(i,m)| {
         let a=m.work_area();
-        json!({"monitor":i+1,"x":(a.position.x-origin.x) as f64/scale,"y":(a.position.y-origin.y) as f64/scale,
+        // Match Win32's physical centres independently of enumeration order and WebView DPI.
+        let center = [m.position().x + (m.size().width / 2) as i32,
+                      m.position().y + (m.size().height / 2) as i32];
+        json!({"monitor":i+1,"center":center,"x":(a.position.x-origin.x) as f64/scale,"y":(a.position.y-origin.y) as f64/scale,
                "width":a.size.width as f64/scale,"height":a.size.height as f64/scale})
     }).collect();
     let core = app.state::<std::sync::Arc<crate::core::Core>>();

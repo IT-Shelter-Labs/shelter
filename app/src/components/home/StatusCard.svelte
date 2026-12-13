@@ -3,7 +3,7 @@
   import { voiceName, voicePhase, voiceHint } from "../../lib/voiceStatus";
 
   // Что сейчас делает помощник — одним словом, и две главные кнопки: «Говорить» и «Стоп».
-  import { Mic, Square, CircleAlert, Power, AudioLines, Cpu, BrainCircuit, Gamepad2 } from "@lucide/svelte";
+  import { Mic, Square, CircleAlert, Power, AudioLines, Cpu, BrainCircuit, Gamepad2, Maximize } from "@lucide/svelte";
   import Reactor from "../Reactor.svelte";
   import { app, get, navigate, refreshStatus, toastError } from "../../lib/store.svelte";
   import { api } from "../../lib/api";
@@ -71,7 +71,8 @@
         <span class="chip {s.asr === 'gigaam' ? 'ok' : 'warn'}" title={uiText("Распознавание речи")}><AudioLines size={12} /> {uiText(s.asr === "gigaam" ? "GigaAM" : "vosk")}</span>
         <span class="chip {s.clone_ready === false || s.voice_status?.reason ? 'warn' : 'ok'}" title={uiText(voiceHint(s.voice_status) || "Голос ответа")}><Cpu size={12} /> {uiText(voiceName(s.voice))}{#if voicePhase(s.voice_status, s.clone_ready)} · {uiText(voicePhase(s.voice_status, s.clone_ready))}{/if}</span>
         <span class="chip {s.llm.enabled ? 'ok' : 'warn'}" title={uiText("Нейросеть")}><BrainCircuit size={12} /> {uiText(s.llm.enabled ? s.llm.model : "без нейросети")}</span>
-        {#if s.in_game}<span class="chip warn"><Gamepad2 size={12} />{uiText(" в игре")}</span>{/if}
+        {#if s.in_game}<span class="chip warn"><Gamepad2 size={12} />{uiText(" в игре")}</span>
+        {:else if s.fullscreen}<span class="chip"><Maximize size={12} />{uiText("Полный экран")}</span>{/if}
       {/if}
     </div>
   </div>

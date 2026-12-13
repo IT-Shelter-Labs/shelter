@@ -2,6 +2,26 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createSettingsSave } from '../src/lib/settingsSave.ts';
 
+test('a snapshot queued before the previous failure applies outstanding live changes once', async () => {
+  const writes = [];
+  let reloads = 0;
+  const save = createSettingsSave(() => new Promise((resolve, reject) => writes.push({resolve, reject})),
+    () => reloads++, assert.fail);
+  save.schedule(true);
+  const first = save.flush();
+  save.schedule(false);
+  const next = save.flush();
+  writes[0].reject(Error('disk'));
+  await assert.rejects(first, /disk/);
+  writes[1].resolve();
+  await next;
+  assert.equal(reloads, 1);
+  const last = save.flush();
+  writes[2].resolve();
+  await last;
+  assert.equal(reloads, 1);
+});
+
 test('a later UI-only change does not drop the earlier live reload', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [];

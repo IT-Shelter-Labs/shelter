@@ -43,12 +43,12 @@
     return ()=>{disposed=true;unlisten?.();clearTimeout(searchTimer);};
   });
   function search() {
-    clearTimeout(searchTimer); const requested=query;
-    searchTimer=setTimeout(async()=>{try{const result=await api.assistant(requested);if(query===requested)app.assistant=result;}catch(e){toastError(e);}},300);
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(() => refreshAssistant(query).catch(toastError), 300);
   }
   async function act(op: string, data: Record<string, unknown> = {}) {
     busy = true;
-    try { await api.assistantAction({op, ...data}); await refreshAssistant(); return true; }
+    try { await api.assistantAction({op, ...data}); await refreshAssistant(query); return true; }
     catch(e) { toastError(e); return false; }
     finally { busy = false; }
   }
@@ -61,7 +61,7 @@
     try {
       const r=await api.assistantAction<{ok:boolean;indexed?:number;error?:string;status?:string}>({op:'memory.index'});
       indexResult=r.ok ? (r.status==='already_running' ? 'Индексация уже идёт.' : `Обновлено записей: ${r.indexed ?? 0}`) : r.error ?? 'Не удалось обновить индекс';
-      await refreshAssistant();
+      await refreshAssistant(query);
     }catch(e){toastError(e);}finally{indexing=false;}
   }
   async function downloadSearchModel() {

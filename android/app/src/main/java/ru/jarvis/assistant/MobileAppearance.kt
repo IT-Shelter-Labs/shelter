@@ -78,19 +78,25 @@ internal data class MobileAppearance(
 
     // Native, static color fields rather than illustrations or raster wallpapers.
     fun backdrop(): GradientDrawable = GradientDrawable(GradientDrawable.Orientation.TL_BR, when (art) {
-        MobileThemeArt.CLASSIC -> intArrayOf(background, background)
-        MobileThemeArt.GLASS -> intArrayOf(0xff211928.toInt(), 0xff161a2b.toInt(), 0xff10292d.toInt())
-        MobileThemeArt.ECLIPSE -> intArrayOf(0xff101426.toInt(), 0xff090b14.toInt(), background)
+        MobileThemeArt.CLASSIC -> intArrayOf(composite(withAlpha(accent, 27), background), background, background)
+        MobileThemeArt.GLASS -> intArrayOf(0xff55385e.toInt(), 0xff242742.toInt(), 0xff124049.toInt())
+        MobileThemeArt.ECLIPSE -> intArrayOf(0xff27282b.toInt(), 0xff111113.toInt(), background)
     })
+
+    fun spotlight(radius: Float, strokeWidth: Int) = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+        intArrayOf(tintedPanel(45), tintedPanel(5), tintedPanel(26))).apply {
+        cornerRadius = radius
+        setStroke(strokeWidth, withAlpha(accent, 78))
+    }
 
     fun swatch(radius: Float, strokeWidth: Int): GradientDrawable = backdrop().apply {
         cornerRadius = radius
         setStroke(strokeWidth, withAlpha(accent, 136))
     }
     fun surface(radius: Float, strokeWidth: Int, emphasized: Boolean = false): GradientDrawable {
-        val lift = if (art == MobileThemeArt.GLASS) 13 else 7
+        val lift = if (art == MobileThemeArt.GLASS) 20 else 10
         val top = Color.argb(Color.alpha(panel), Color.red(panel) + lift, Color.green(panel) + lift, Color.blue(panel) + lift)
-        return GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(top, panel)).apply {
+        return GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(top, tintedPanel(9), panel)).apply {
             cornerRadius = radius
             setStroke(strokeWidth, if (emphasized) accent else withAlpha(accent, 49))
         }

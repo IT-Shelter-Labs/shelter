@@ -8,7 +8,7 @@ pub const POST: &[&str] = &[
     "/api/persona/delete", "/api/persona/export", "/api/persona/import", "/api/persona/attach",
     "/api/persona/restore", "/api/persona/download", "/api/avatar/motion", "/api/avatar/generate",
     "/api/avatar/options", "/api/avatar/finished", "/api/avatar/seated", "/api/avatar/resize", "/api/avatar/dismiss",
-    "/api/avatar/interact",
+    "/api/avatar/interact", "/api/showcase",
     "/api/scenarios", "/api/settings/reload", "/api/schedule/cancel", "/api/audio/test",
     "/api/companion", "/api/textops", "/api/plugins", "/api/connections/test", "/api/media", "/api/minecraft",
     "/api/image/generate", "/api/factorio", "/api/minecraft/npc",

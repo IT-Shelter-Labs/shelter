@@ -10,9 +10,41 @@ test('one caption stack stays onscreen for tall text at every screen edge', () =
   }
 });
 import * as THREE from 'three';
+import { BodyHitArea } from '../src/avatar/renderBudget.ts';
+import { avatarSurface } from '../src/avatar/surface.ts';
+
+test('standing buffer preserves physical pixel density and leaves the full action envelope available', () => {
+  for (const dpr of [1, 1.25, 1.5, 2, 3]) {
+    const args = [-300, 800, 360, 700, 175, dpr];
+    const idle = avatarSurface(...args, 390);
+    const action = avatarSurface(...args);
+    assert.equal(idle.ratio, action.ratio);
+    assert.ok(idle.width * idle.height < .5 * action.width * action.height);
+    assert.equal(idle.top + idle.height, action.top + action.height);
+    assert.ok(Math.abs(idle.left + idle.width / 2 + 300) <= 1 / dpr);
+    assert.equal(avatarSurface(...args, 1500).width, action.width);
+  }
+});
+
+test('body picking follows the displayed skeleton, even without optional neck and toes', () => {
+  const bones = {};
+  for (const [id, x, y] of [['head', 0, 85], ['hips', 0, 50], ['leftLowerArm', 20, 60], ['leftHand', 30, 40],
+    ['rightLowerLeg', -12, 30], ['rightFoot', -16, 0]]) {
+    bones[id] = new THREE.Object3D();
+    bones[id].position.set(x, y, 0);
+    bones[id].updateMatrixWorld();
+  }
+  const area = new BodyHitArea({ humanoid: {getNormalizedBoneNode: name => bones[name]} });
+  for (const [x,y] of [[0,100], [0,44], [31,37], [-16,0]]) assert.ok(area.hit(x,y,100));
+  assert.ok(!area.hit(64,64,100));
+  bones.leftHand.position.x = 72;
+  bones.leftHand.updateMatrixWorld();
+  assert.ok(area.hit(72,40,100));
+  assert.ok(!area.hit(30,40,100));
+});
 import { RigMotion } from '../src/avatar/motion.ts';
 import { validateGlb } from '../src/avatar/assets.ts';
-import { Travel, destination } from '../src/avatar/desktop.ts';
+import { Travel, destination, presentation, MINI_WIDTH, MINI_HEIGHT } from '../src/avatar/desktop.ts';
 import { Locomotion, PoseClip, heading, tailoredIdle, turnTowards } from '../src/avatar/locomotion.ts';
 import { VRMHumanBoneList, VRMHumanBoneParentMap } from '@pixiv/three-vrm';
 import { VRMAnimationLoaderPlugin } from '@pixiv/three-vrm-animation';
@@ -464,4 +496,30 @@ test('accepts VRM 0/1 and VRMA, refuses external network/disk resources', () => 
   }
   assert.throws(() => validateGlb(new ArrayBuffer(10), 'VRMC_vrm'));
   assert.throws(() => validateGlb(glb({ asset: { version: '2.0' } }), 'VRMC_vrm'));
+});
+
+test('fullscreen video above the primary display preserves a free home and redirects a blocked one', () => {
+  const primary = { x: 0, y: 720, width: 1920, height: 1040, center: [960, 540] };
+  const above = { x: 2554, y: 0, width: 1280, height: 720, center: [3194, -360] };
+  const right = { x: 1920, y: 720, width: 1920, height: 860, center: [2880, 450] };
+  const screens = [primary, above, right];
+  const home = { x: 3400, y: 680 };
+  assert.equal(presentation(screens, [], home), null);
+  assert.equal(presentation(screens, [primary.center], home).stay, true);
+  assert.equal(presentation(screens, [above.center], home).target, primary);
+  const plan = presentation(screens, [primary.center, above.center], home);
+  assert.equal(plan.target, right);
+  assert.equal(plan.compact, false);
+  assert.deepEqual(home, { x: 3400, y: 680 });
+});
+
+test('one screen or all screens occupied uses a compact portrait inside a real work area', () => {
+  const a = { x: 0, y: 0, width: 1280, height: 680, center: [-960, 540] };
+  const b = { x: 1280, y: 50, width: 1080, height: 720, center: [810, 540] };
+  for (const screens of [[a], [a,b]]) {
+    const plan = presentation(screens, screens.map(s=>s.center), {x:300, y:600});
+    assert.equal(plan.compact, true);
+    const p = destination(plan.target, 'bottom-right', MINI_WIDTH, MINI_HEIGHT);
+    assert.ok(p.x+MINI_WIDTH/2 < a.width && p.y < a.height && p.y > MINI_HEIGHT);
+  }
 });

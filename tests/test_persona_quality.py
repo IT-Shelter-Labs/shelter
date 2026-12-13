@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from shelter_core import personas
+from shelter_core import personas, gaming
 from shelter_core import voice
 from shelter_core import tasks
 from shelter_core import avatar_motion
@@ -120,19 +120,53 @@ class AvatarBehavior(unittest.TestCase):
         self.assertEqual(avatar_motion.command("танцуй в темпе 130", {})["bpm"], 130)
         self.assertIsNone(avatar_motion.command("танцуй в темпе 999", {}))
 
-    def test_busy_hides_without_ending_desired_visibility(self):
+    def test_fullscreen_repositions_without_ending_dialogue(self):
         avatar = AvatarController()
         cfg = self.config()
-        with patch("shelter_core.gaming.busy", return_value=False), patch("shelter_core.bus.publish") as publish:
+        with patch.object(gaming, "display", return_value=gaming.Display()) as display, patch("shelter_core.bus.publish") as publish:
             avatar.configure(cfg)
             avatar.start()
-            with patch("shelter_core.gaming.busy", return_value=True):
+            for centers in (((960, 540),), ((-960, 540),), ()):
+                display.return_value = gaming.Display(fullscreen=centers)
                 avatar._last_tick = 0
                 avatar.tick(cfg)
-                self.assertEqual(publish.call_args.kwargs["state"], "hide")
+                self.assertEqual(publish.call_args.kwargs["state"], "show")
+                self.assertEqual(publish.call_args.kwargs["occupied"], centers)
+                self.assertTrue(avatar._dialogue_visible)
+            avatar.hide()
+            publish.reset_mock()
+            display.return_value = gaming.Display(fullscreen=((960, 540),))
+            avatar._last_tick = 0
+            avatar.tick(cfg)
+            publish.assert_not_called()
+
+    def test_explicit_hide_still_respected(self):
+        avatar = AvatarController()
+        cfg = self.config()
+        cfg["ui"]["avatar"]["hide_busy"] = True
+        with patch.object(gaming, "display", return_value=gaming.Display()) as display, patch("shelter_core.bus.publish") as publish:
+            avatar.configure(cfg)
+            avatar.start()
+            display.return_value = gaming.Display(fullscreen=((960, 540),))
+            avatar._last_tick = 0
+            avatar.tick(cfg)
+            self.assertEqual(publish.call_args.kwargs["state"], "hide")
+            display.return_value = gaming.Display()
             avatar._last_tick = 0
             avatar.tick(cfg)
             self.assertEqual(publish.call_args.kwargs["state"], "show")
+
+    def test_fullscreen_does_not_imply_game(self):
+        center = (960, -360)
+        for name in ("firefox.exe", "chrome.exe", "vlc.exe", "unknown.exe"):
+            ctx = gaming._classify(name, (), center, [center], True)
+            self.assertFalse(ctx.in_game)
+            self.assertEqual(ctx.occupied, (center,))
+        self.assertTrue(gaming._classify("cs2.exe", (), center, [center], True).in_game)
+        windowed = gaming._classify("custom.exe", ("custom.exe",), center, [], False)
+        self.assertTrue(windowed.in_game)
+        self.assertEqual(windowed.occupied, (center,))
+        self.assertFalse(windowed.fullscreen)
 
     def test_motion_remains_visible_after_command_and_expires(self):
         avatar = AvatarController()

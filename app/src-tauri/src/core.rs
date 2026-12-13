@@ -377,6 +377,9 @@ impl Core {
                                 let Ok(line) = line else { break };
                                 if let Ok(event) = serde_json::from_str::<Value>(&line) {
                                     let kind = event.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                    if kind == "showcase" && event["op"] == "open" {
+                                        crate::show_media(&app);
+                                    }
                                     if kind == "avatar" {
                                         crate::avatar::handle(&app, &event);
                                     }

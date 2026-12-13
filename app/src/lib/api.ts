@@ -13,6 +13,14 @@ export type CoreState = {
   root: string;
 };
 
+export type MediaItem = {
+  app: string; source: string; key?: string; title: string; artist: string; album?: string;
+  kind?: "music" | "video" | "unknown"; playing: boolean; has_artwork?: boolean;
+  next_enabled?: boolean; previous_enabled?: boolean; play_enabled?: boolean; pause_enabled?: boolean;
+  timeline?: { position: number; duration: number; seekable: boolean; rate: number } | null;
+  volume?: { level: number; scope: "system" | "player" | "application" } | null;
+};
+
 export type CoreStatus = {
   version: string;
   listening: boolean;
@@ -30,6 +38,7 @@ export type CoreStatus = {
   echo?: { speaker: string | null; error: string | null; frames: number } | null;
   llm: { enabled: boolean; model: string; provider: string };
   in_game: boolean;
+  fullscreen?: boolean;
   mic: string;
   wake_word: string;
   workers: Record<string, { state: string; error: string }>;
@@ -198,8 +207,13 @@ export const api = {
     invoke<T>("core_post", { path: "/api/discord/voice", body }),
   reloadSettings: () => invoke<{ applied: string[] }>("core_post", { path: "/api/settings/reload", body: {} }),
   cancel: () => invoke<{ ok: boolean; stopped: string[] }>("core_post", { path: "/api/cancel", body: {} }),
-  media: () => invoke<{ playing: { app: string; source: string; title: string; artist: string; playing: boolean; next_enabled?: boolean; previous_enabled?: boolean } | null }>("core_post", { path: "/api/media", body: {} }),
-  mediaControl: (action: string, source: string) => invoke<{ok: boolean}>("core_post", {path:"/api/media",body:{action,source}}),
+  media: () => invoke<{ playing: MediaItem | null }>("core_post", { path: "/api/media", body: {dashboard:true} }),
+  mediaArtwork: ({ source, key }: Pick<MediaItem, "source" | "key">) => invoke<{artwork: string | null}>("core_post", {
+    path: "/api/media", body: { dashboard: true, action: "artwork", source, key },
+  }),
+  mediaControl: (action: string, { source, key, volume }: MediaItem, value?: number) => invoke<{ok: boolean}>("core_post", {
+    path: "/api/media", body: key ? {dashboard:true, action, source, key, value, scope:volume?.scope} : {action,source},
+  }),
   timers: () => invoke<{ items: { id?: string; label: string; due: number; repeat?: string; kind?: string }[] }>("core_get", { path: "/api/avatar/timers" }),
   scenarios: () => invoke<ScenarioSnapshot>("core_get", { path: "/api/scenarios" }),
   scenarioOp: <T = any>(body: Record<string, unknown>) => invoke<T>("core_post", { path: "/api/scenarios", body }),

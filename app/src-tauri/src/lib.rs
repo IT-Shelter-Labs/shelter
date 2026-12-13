@@ -273,6 +273,31 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+fn show_media(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = handle.get_webview_window("showcase") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            return;
+        }
+        let result = tauri::WebviewWindowBuilder::new(
+            &handle, "showcase", tauri::WebviewUrl::App("showcase.html".into()),
+        )
+        .title("Shelter")
+        .inner_size(860., 620.)
+        .min_inner_size(430., 340.)
+        .center()
+        .decorations(false)
+        .always_on_top(true)
+        .build();
+        if let Err(error) = result {
+            eprintln!("media window: {error}");
+        }
+    });
+}
+
 fn show_context(app: &AppHandle) {
     show_main(app);
     let _ = app.emit("assistant:context", true);
@@ -420,6 +445,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             // Крестик прячет окно в трей: ассистент продолжает слушать.
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "showcase" { return; }
                 api.prevent_close();
                 if window.label() == "avatar" { avatar::dismiss(window.app_handle()); }
                 else { let _ = window.hide(); }

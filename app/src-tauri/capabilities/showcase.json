@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "showcase",
+  "description": "Local media viewer",
+  "windows": ["showcase"],
+  "permissions": [
+    "core:event:allow-listen", "core:event:allow-unlisten",
+    "core:window:allow-start-dragging", "core:window:allow-toggle-maximize",
+    "core:window:allow-destroy",
+    { "identifier": "opener:allow-open-url", "allow": [
+      { "url": "https://commons.wikimedia.org/wiki/*" },
+      { "url": "https://ru.wikipedia.org/wiki/*" },
+      { "url": "https://www.youtube.com/results?*" }
+    ] }
+  ]
+}

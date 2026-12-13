@@ -25,37 +25,44 @@ export function useDenseMeshBudget(vrm: VRM) {
 /** Pointer picking only needs the body, hands and feet. Dense VRMs can have
  * hundreds of thousands of skinned triangles and multiple outline passes. */
 export class BodyHitArea {
-  private readonly segments: { a: Object3D; b: Object3D; radius: number }[] = [];
+  private readonly segments: { a: Object3D; b: Object3D; radius: number; extension: number }[] = [];
+  private readonly head: Object3D | null;
   private readonly a = new Vector3();
   private readonly b = new Vector3();
 
   constructor(vrm: VRM) {
-    const add = (from: VRMHumanBoneName, to: VRMHumanBoneName, radius: number) => {
+    this.head = vrm.humanoid.getNormalizedBoneNode("head");
+    const add = (from: VRMHumanBoneName, to: VRMHumanBoneName, radius: number, extension = 1) => {
       const a = vrm.humanoid.getNormalizedBoneNode(from);
       const b = vrm.humanoid.getNormalizedBoneNode(to);
-      if (a && b) this.segments.push({ a, b, radius });
+      if (a && b) this.segments.push({ a, b, radius, extension });
     };
-    add("hips", "neck", .12);
-    add("head", "head", .102);
+    add("hips", vrm.humanoid.getNormalizedBoneNode("neck") ? "neck" : "head", .12);
     for (const side of ["left", "right"] as const) {
       add("chest", `${side}UpperArm`, .07);
       add(`${side}UpperArm`, `${side}LowerArm`, .053);
-      add(`${side}LowerArm`, `${side}Hand`, .048);
+      add(`${side}LowerArm`, `${side}Hand`, .048, 1.13);
       add("hips", `${side}UpperLeg`, .072);
       add(`${side}UpperLeg`, `${side}LowerLeg`, .063);
-      add(`${side}LowerLeg`, `${side}Foot`, .05);
+      add(`${side}LowerLeg`, `${side}Foot`, .05, 1.13);
       add(`${side}Foot`, `${side}Toes`, .043);
     }
   }
 
   hit(x: number, y: number, height: number) {
+    // Pick against the last rendered pose. Updating each ancestor chain
+    // here would repeat the render traversal while handling pointer input.
+    if (this.head) {
+      this.a.setFromMatrixPosition(this.head.matrixWorld);
+      if (Math.hypot(this.a.x - x, this.a.y + height * .047 - y) <= Math.max(12, height * .102)) return true;
+    }
     for (const segment of this.segments) {
-      segment.a.getWorldPosition(this.a);
-      segment.b.getWorldPosition(this.b);
+      this.a.setFromMatrixPosition(segment.a.matrixWorld);
+      this.b.setFromMatrixPosition(segment.b.matrixWorld);
       const dx = this.b.x - this.a.x, dy = this.b.y - this.a.y;
       const length2 = dx * dx + dy * dy;
-      const t = length2 ? Math.min(1, Math.max(0, ((x - this.a.x) * dx + (y - this.a.y) * dy) / length2)) : 0;
-      const radius = segment.radius * height;
+      const t = length2 ? Math.min(segment.extension, Math.max(0, ((x - this.a.x) * dx + (y - this.a.y) * dy) / length2)) : 0;
+      const radius = Math.max(8, segment.radius * height);
       if ((x - this.a.x - dx * t) ** 2 + (y - this.a.y - dy * t) ** 2 <= radius ** 2) return true;
     }
     return false;

@@ -36,6 +36,7 @@ class AvatarController:
         self._lock = threading.Lock()
         self._visible = False
         self._busy = False
+        self._occupied = ()
         self._last_tick = 0
         self._motion_until = 0
         self._motion_id = ""
@@ -64,6 +65,7 @@ class AvatarController:
         self.config = {
             "mode": ui.get("mode", "hud"),
             "hidden": ui.get("layout") == "hidden",
+            "corner": ui.get("corner", "bottom-right"),
             "vtube": ui.get("vtube_studio") or {},
             "persona": {"id": persona.get("id"), "name": persona.get("name"),
                         "model": (persona.get("avatar") or {}).get("model", ""),
@@ -116,7 +118,8 @@ class AvatarController:
         if state == "hide":
             from shelter_core import plugin_extensions
             plugin_extensions.react("hide")  # invalidate an in-flight reaction
-        bus.publish("avatar", state=state, **self.config.get("persona", {}))
+        bus.publish("avatar", state=state, occupied=self._occupied, corner=self.config.get("corner"),
+                    **self.config.get("persona", {}))
 
     def tick(self, config):
         """Не закрывать диалог из-за скрытия модели поверх полноэкранного приложения."""
@@ -134,10 +137,13 @@ class AvatarController:
             self._visible = False
             self._publish("hide")
         from shelter_core import gaming
-        busy = bool(self.config["persona"]["options"].get("hide_busy", True)) and gaming.busy(config)
-        if busy != self._busy:
-            self._busy = busy
-            self._publish("hide" if busy else "show" if self._visible else "hide")
+        occupied = gaming.display(config).occupied
+        hide = bool(occupied and self.config["persona"]["options"].get("hide_busy", False))
+        if occupied != self._occupied or hide != self._busy:
+            self._occupied = occupied
+            self._busy = hide
+            if self._visible:
+                self._publish("hide" if hide else "show")
 
     def _keep_visible(self):
         return (self._seated or self._dialogue_visible or self.config["persona"]["always"]

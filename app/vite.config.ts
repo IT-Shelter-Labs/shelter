@@ -3,7 +3,7 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import http from "node:http";
-import { APP_VERSION } from "./src/lib/version";
+import { APP_VERSION } from "./src/lib/version.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 // npm run dev:bridge — окно в обычном браузере на данных тестового стенда ядра
@@ -55,8 +55,14 @@ function devBridge(): Plugin {
           }
           if (command === "core_get") { const r = await core("GET", args.path); return reply(r.status < 400 ? 200 : 400, r.status < 400 ? r.data : { error: r.data.error }); }
           if (command === "core_post") { const r = await core("POST", args.path, args.body ?? {}); return reply(r.status < 400 ? 200 : 400, r.status < 400 ? r.data : { error: r.data.error }); }
-          if (command === "settings_get") return reply(200, (await core("GET", "/", undefined, CORE + 1)).data);
-          if (command === "settings_save") return reply(200, (await core("POST", "/", { user: args.user }, CORE + 1)).data);
+          if (command === "settings_get") {
+            const result = await core("GET", "/", undefined, CORE + 1);
+            return reply(result.status, result.data);
+          }
+          if (command === "settings_save") {
+            const result = await core("POST", "/", { user: args.user }, CORE + 1);
+            return reply(result.status, result.data);
+          }
           if (command === "setup_check") return reply(200, {});
           return reply(200, {});
         } catch (error) {
@@ -111,7 +117,7 @@ export default defineConfig(({ mode }) => {
     chunkSizeWarningLimit: 1500,
     rollupOptions: {
       // Второе окно — персонаж (VRM): отдельная лёгкая страница без Svelte.
-      input: { main: "index.html", avatar: "avatar.html" },
+      input: { main: "index.html", avatar: "avatar.html", showcase: "showcase.html" },
     },
   },
 };

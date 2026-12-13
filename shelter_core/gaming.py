@@ -1,7 +1,7 @@
 """Игровой режим и приглушение звука.
 
-busy()   — на переднем плане полноэкранное окно без рамки или программа
-           из ui.busy_apps.
+busy()   — на переднем плане игра или программа из ui.busy_apps.
+display() — отдельно определяет занятые экраны для размещения персонажа.
 duck()   — приглушить остальные программы, пока Джарвис слушает и говорит;
 restore() — вернуть громкость. Исходные уровни сохраняются в файл, чтобы
            после аварийного завершения громкость вернулась при следующем запуске.
@@ -13,6 +13,8 @@ earcon() — короткий сигнал: «слышу» и «сделано»
 from shelter_core.paths import ROOT_DIR
 
 import ctypes
+from dataclasses import dataclass
+from functools import lru_cache
 import json
 import os
 import threading
@@ -25,72 +27,159 @@ DUCK_STATE = os.path.join(ROOT, "logs", "ducked.json")
 
 _lock = threading.Lock()
 _ducked = {}          # pid -> исходная громкость
-_busy_cache = (0.0, False)
 
 
-# ---------------------------------------------------------------- занятость
+@dataclass(frozen=True)
+class Display:
+    in_game: bool = False
+    fullscreen: tuple = ()  # physical monitor centres, foreground first
+    windowed: tuple = ()
+
+    @property
+    def occupied(self):
+        return self.fullscreen + tuple(p for p in self.windowed if p not in self.fullscreen)
+
 
 OWN_PROCESSES = {"jarvis.exe", "jarvis-hud.exe", "shelter.exe"}
+GAME_PROCESSES = {"minecraft.windows.exe", "factorio.exe", "hoi4.exe", "dota2.exe",
+                  "cs2.exe", "valorant-win64-shipping.exe", "fortniteclient-win64-shipping.exe"}
+_display_cache = None
 
 
-def _fullscreen_foreground(process=None):
-    if os.name != "nt":
-        return False
-    user32 = ctypes.windll.user32
-    from ctypes import wintypes
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd or hwnd == user32.GetShellWindow():
-        return False
-    if (process if process is not None else _foreground_process()) in OWN_PROCESSES:
-        return False          # своё окно персонажа на весь рабочий стол — не игра
-    name = ctypes.create_unicode_buffer(64)
-    user32.GetClassNameW(hwnd, name, 64)
-    if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-        return False
-    style = user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF
-    if style & 0x00C00000 == 0x00C00000 and style & 0x00040000:   # обычное окно с рамкой
-        return False
-    rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
-
-    class MONITORINFO(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
-                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
-    info = MONITORINFO()
-    info.cbSize = ctypes.sizeof(MONITORINFO)
-    monitor = user32.MonitorFromWindow(hwnd, 2)
-    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-        return False
-    m = info.rcMonitor
-    return rect.left <= m.left and rect.top <= m.top and rect.right >= m.right and rect.bottom >= m.bottom
+def _classify(foreground, apps, active, fullscreen, foreground_full):
+    configured = bool(foreground and foreground not in OWN_PROCESSES and foreground in apps)
+    game = configured or (foreground_full and (foreground in GAME_PROCESSES or foreground.endswith("-win64-shipping.exe")))
+    return Display(game, tuple(fullscreen), (active,) if configured and active else ())
 
 
-def _foreground_process():
+@lru_cache(maxsize=1)
+def _display_api():
+    from ctypes import wintypes as w
+
+    user = ctypes.WinDLL("user32")
+    dwm = ctypes.WinDLL("dwmapi")
+    user.GetForegroundWindow.restype = w.HWND
+    user.MonitorFromWindow.restype = w.HANDLE
+    user.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+    user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.c_void_p]
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("bounds", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+    set_dpi = getattr(user, "SetThreadDpiAwarenessContext", None)
+    if set_dpi:
+        set_dpi.restype = ctypes.c_void_p
+        set_dpi.argtypes = [ctypes.c_void_p]
+    return user, dwm, MonitorInfo, set_dpi
+
+
+def _windows_display(apps):
+    from ctypes import wintypes as w
+    import psutil
+
+    user, dwm, MonitorInfo, set_dpi = _display_api()
+    fg = user.GetForegroundWindow()
+    pid = w.DWORD()
+    user.GetWindowThreadProcessId(w.HWND(fg), ctypes.byref(pid))
     try:
-        user32 = ctypes.windll.user32
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
-        import psutil
-        return psutil.Process(pid.value).name().lower()
-    except Exception:
-        return ""
+        process = psutil.Process(pid.value).name().lower() if pid.value else ""
+    except psutil.Error:
+        process = ""
+
+    def inspect():
+        # DWM bounds are physical pixels. Request monitor coordinates in the same
+        # space even when the Python host is not DPI-aware.
+        monitors = {}
+
+        def monitor(hwnd):
+            handle = user.MonitorFromWindow(hwnd, 0)
+            if handle not in monitors:
+                info = MonitorInfo()
+                info.size = ctypes.sizeof(info)
+                if not handle or not user.GetMonitorInfoW(handle, ctypes.byref(info)):
+                    return None
+                r = info.bounds
+                monitors[handle] = (((r.left + r.right) // 2, (r.top + r.bottom) // 2), r, info.work)
+            return monitors[handle]
+
+        active = monitor(fg) if fg else None
+        fullscreen = []
+        covered = set()
+        foreground_full = False
+        # EnumWindows is front to back. Keep playing video on a second display
+        # even if focus moves away. Ignore minimized, cloaked and overlay windows.
+        @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        def visit(handle, _):
+            nonlocal foreground_full
+            h = w.HWND(handle)
+            if not user.IsWindowVisible(h) or user.IsIconic(h):
+                return True
+            if user.GetWindowLongW(h, -20) & (0x80 | 0x08000000):  # tool / noactivate
+                return True
+            item = monitor(handle)
+            if not item or item[0] in covered:
+                return True
+            center, m, work = item
+            cloaked = w.DWORD()
+            dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)
+            if cloaked.value:
+                return True
+            r = w.RECT()
+            if dwm.DwmGetWindowAttribute(h, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:
+                if not user.GetWindowRect(h, ctypes.byref(r)):
+                    return True
+            if not (r.left <= center[0] < r.right and r.top <= center[1] < r.bottom):
+                return True
+            name = ctypes.create_unicode_buffer(96)
+            user.GetClassNameW(h, name, len(name))
+            if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                return True
+            covered.add(center)
+            style = user.GetWindowLongW(h, -16)
+            # A maximized framed window can cover a monitor with an auto-hidden taskbar.
+            # With a visible taskbar, DWM bounds distinguish it from browser fullscreen.
+            if (style & 0x00C40000 == 0x00C40000 and work.right - work.left == m.right - m.left
+                    and work.bottom - work.top == m.bottom - m.top
+                    or handle == fg and process in OWN_PROCESSES):
+                return True
+            if r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom:
+                if handle == fg:
+                    fullscreen.insert(0, center)
+                    foreground_full = True
+                else:
+                    fullscreen.append(center)
+            return True
+
+        user.EnumWindows(visit, 0)
+        return _classify(process, apps, active and active[0], fullscreen, foreground_full)
+
+    previous = set_dpi(-4) if set_dpi else None
+    try:
+        return inspect()
+    finally:
+        if previous:
+            set_dpi(previous)
+
+
+def display(config):
+    global _display_cache
+    if os.name != "nt":
+        return Display()
+    apps = tuple(str(a).strip().lower() for a in (config.get("ui") or {}).get("busy_apps") or [])
+    now = time.monotonic()
+    cached = _display_cache
+    if cached and cached[1] == apps and now - cached[0] < 0.75:
+        return cached[2]
+    try:
+        result = _windows_display(apps)
+    except (OSError, AttributeError):
+        result = Display()
+    _display_cache = (now, apps, result)
+    return result
 
 
 def busy(config):
-    """Занят ли человек игрой/видео. Кэш на секунду — дёргать можно часто."""
-    global _busy_cache
-    now = time.monotonic()
-    if now - _busy_cache[0] < 1.0:
-        return _busy_cache[1]
-    result = False
-    if os.name == "nt":
-        # Windows can keep reporting BUSY while the user is back in a normal
-        # window. Use the actual foreground window to decide whether to hide.
-        foreground = _foreground_process()
-        apps = [str(a).lower() for a in ((config.get("ui") or {}).get("busy_apps") or [])]
-        result = foreground not in OWN_PROCESSES and (foreground in apps or _fullscreen_foreground(foreground))
-    _busy_cache = (now, result)
-    return result
+    return display(config).in_game
 
 
 # ------------------------------------------------------------- приглушение

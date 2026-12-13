@@ -1,7 +1,6 @@
 <script lang="ts">
   import { t as uiText } from "../lib/i18n.svelte";
 
-  import { onMount } from "svelte";
   import { open } from "../lib/fileDialogs";
   import { Paperclip, Square, Plus, X, Clipboard, RotateCcw } from "@lucide/svelte";
   import { app, refreshAssistant, toastError } from "../lib/store.svelte";
@@ -13,11 +12,6 @@
   const labels: Record<string, string> = {queued: "В очереди", running: "Выполняю", done: "Завершено", failed: "Ошибка", cancelled: "Остановлено", interrupted: "Прервано при перезапуске"};
   const active = $derived(app.assistant?.runs.find(r => r.status === "running" || r.status === "queued"));
   const progress = $derived([...app.feed].reverse().find(e=>e.kind==="progress" && e.session_id===app.assistant?.session_id && e.time>(active?.created ?? Infinity))?.text);
-  onMount(() => {
-    refreshAssistant().catch(toastError);
-    const timer = setInterval(() => refreshAssistant().catch(() => {}), 3000);
-    return () => clearInterval(timer);
-  });
   async function act(op: string, fields: Record<string, unknown> = {}) {
     busy = true;
     try { await api.assistantAction({op, ...fields}); await refreshAssistant(); }

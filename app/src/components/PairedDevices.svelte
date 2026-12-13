@@ -21,6 +21,14 @@
   let noEndpoint = $state<"" | "loopback" | "no-lan">("");
   const endpoint = $derived(code?.endpoints?.find((item) => item.endpoint === picked) ?? code?.endpoints?.[0]);
   let now = $state(Date.now());
+  async function copyPairing() {
+    if (!endpoint || !code || code.until <= Date.now()) return;
+    try {
+      const url = encodeURIComponent(endpoint.endpoint);
+      await navigator.clipboard.writeText(`shelter://pair?v=1&endpoint=${url}&code=${code.code}`);
+      toast(uiText("Ссылка скопирована. Вставьте её в Shelter на своём телефоне."), "success");
+    } catch (error) { toastError(error); }
+  }
 
   async function load() {
     if (!app.status) return;
@@ -102,6 +110,8 @@
         <p class="notice warn">{uiText("Генератор QR недоступен. Используйте адрес и ручной код.")}</p>
       {/if}
       <p class="dim small">{uiText("Для ручного подключения:")} <span class="mono">{endpoint.endpoint}</span></p>
+      <button class="btn" onclick={copyPairing}>{uiText("Скопировать ссылку для телефона")}</button>
+      <p class="dim small">{uiText("В ссылке есть одноразовый код. Не передавайте её другим людям.")}</p>
       <p class="dim small">{uiText("Не подключается? Проверьте общую сеть, гостевой режим Wi-Fi и разрешение для пульта в брандмауэре Windows.")}</p>
     {/if}
   {/if}

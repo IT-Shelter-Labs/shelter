@@ -24,6 +24,10 @@ import kotlin.math.roundToInt
 internal class CompanionOverlay(private val context: Context) {
     companion object {
         const val PREFERENCE = "companion_overlay"
+        const val ECO = "companion_eco"
+        fun economy(context: Context) =
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean(ECO, false) ||
+                context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
         const val ROAM = "companion_overlay_walk"
         private const val IDLE = "Жду голосового вызова"
         val activityVisible = MutableStateFlow(false)
@@ -65,7 +69,7 @@ internal class CompanionOverlay(private val context: Context) {
 
     private fun canRoam() = pointer == MotionEvent.INVALID_POINTER_ID && !dismissed && lastPhase == IDLE &&
         prefs.getBoolean(ROAM, false) && prefs.getBoolean("mobile_avatar_motion", true) &&
-        ValueAnimator.areAnimatorsEnabled() && allowed() &&
+        ValueAnimator.areAnimatorsEnabled() && !economy(context) && allowed() &&
         context.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled != true
 
     private fun scheduleRoam(delay: Long = 9_000L) {
@@ -80,6 +84,14 @@ internal class CompanionOverlay(private val context: Context) {
         val current = walking
         walking = null
         current?.cancel()
+    }
+
+    fun onPowerChanged() {
+        viewer?.refreshPower()
+        if (economy(context)) {
+            cancelRoam()
+            if (!dragging) viewer?.let(::renderPhase)
+        } else scheduleRoam()
     }
 
     fun refreshScreenState() { update(lastPhase) }

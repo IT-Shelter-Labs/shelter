@@ -8,6 +8,24 @@ import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 
 object Endpoints {
+    fun pairingAddress(raw: String, allowLanHttp: Boolean): String {
+        val value = raw.trim()
+        val host = Regex("""(?:[0-9]{1,3}\.){3}[0-9]{1,3}""")
+        val local = value.substringBefore(':')
+        val address = if (host.matches(local) && !value.contains('/')) {
+            "http://" + if (':' in value) value else "$value:8765"
+        } else value
+        return checked(address, allowLanHttp)
+    }
+
+    fun cloudKey(saved: String, next: String, previous: String, entered: String): String {
+        if (saved.isNotBlank() && !sameOrigin(saved, next)) {
+            require(entered.isNotBlank() && entered != previous) { "Для нового сервера введите отдельный ключ API" }
+        }
+        val value = entered.ifBlank { if (saved.isBlank()) "" else previous }
+        require(value.isNotBlank()) { "Укажите API-ключ и ID модели" }
+        return value
+    }
     fun personalChannelSecure(raw: String): Boolean = runCatching {
         val uri = URI(checked(raw, true))
         val host = uri.host.removePrefix("[").removeSuffix("]").lowercase()
@@ -24,8 +42,11 @@ object Endpoints {
     }
 
     fun checked(raw: String, allowLanHttp: Boolean): String {
-        val uri = URI(raw.trim())
+        val uri = try { URI(raw.trim()) } catch (_: java.net.URISyntaxException) {
+            throw IllegalArgumentException("Нужен полный адрес https://…")
+        }
         require(uri.scheme in listOf("http", "https") && !uri.host.isNullOrBlank()) { "Нужен полный адрес https://…" }
+        require(!uri.rawAuthority.endsWith(':') && (uri.port == -1 || uri.port in 1..65535)) { "Проверьте порт сервера" }
         require(uri.userInfo == null && uri.query == null && uri.fragment == null) { "Ключи и параметры не должны находиться в адресе сервера" }
         if (uri.scheme == "http") {
             val host = uri.host.removePrefix("[").removeSuffix("]").lowercase()
@@ -54,7 +75,7 @@ class Transport {
         try {
             connection.connectTimeout = 10000
             connection.readTimeout = when {
-                path in setOf("/api/pair", "/api/desk", "/api/files", "/api/capabilities") -> 8000
+                path in setOf("/api/pair", "/api/desk", "/api/files", "/api/capabilities", "/api/state") -> 8000
                 path.startsWith("/api/audio") -> 12000
                 else -> 60000
             }

@@ -11,6 +11,13 @@
       #avatar-backdrop[data-scene="studio"] { background: radial-gradient(ellipse at 50% 40%,#38525c,#111d27 75%); }
       #avatar-backdrop[data-scene="night"] { background: radial-gradient(ellipse at 75% 16%,#c9d6f5 0 4%,transparent 5%),linear-gradient(165deg,#1d2c49,#121324 58%,#070b13); }
       #avatar-backdrop[data-scene="sunset"] { background: radial-gradient(ellipse at 62% 56%,#ffc586 0 12%,transparent 13%),linear-gradient(155deg,#49355c,#ac6580 52%,#503447 80%); }
+      #avatar-backdrop.mini {
+        background: radial-gradient(ellipse at 50% 40%, #244c60e8, #081622ed 85%);
+        box-shadow: inset 0 0 0 1px #9feaff55, 0 3px 12px #0004;
+        border-radius: 22px;
+      }
+      body.mini #captions { width: 242px; }
+      body.mini #say { background: #0c1b26eb; border-color: #9feaff40; font-size: 12px; }
       #say {
         padding: 8px 12px; box-sizing:border-box;
         font: 500 13px/1.4 "Segoe UI", system-ui, sans-serif; color: #fff;

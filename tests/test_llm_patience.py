@@ -6,6 +6,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from shelter_core import main  # noqa: E402
@@ -33,9 +35,32 @@ class Patience(unittest.TestCase):
             got = list(main.patient(slow(30, []), None))
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(got[-1][0], "error")
-        self.assertIn("видеокарта", got[-1][1])
+        self.assertIn("Нет ответа", got[-1][1])
+
+    def test_late_tool_after_timeout_is_cancelled_without_cancelling_parent(self):
+        import threading
+        from shelter_core import tasks
+        parent = tasks.Token()
+        release = threading.Event()
+        done = threading.Event()
+        calls = []
+        def late():
+            try:
+                release.wait(3)
+                tasks.check()
+                calls.append("late")
+                yield "text", "Поздно"
+            finally:
+                done.set()
+        with patch.object(main, "LLM_GIVE_UP_AFTER", 0.01):
+            self.assertEqual(list(main.patient(late(), parent))[-1][0], "error")
+        release.set()
+        self.assertTrue(done.wait(1))
+        self.assertFalse(parent.is_set())
+        self.assertEqual(calls, [])
 
     def test_stop_is_not_a_goodbye(self):
         from shelter_core import voice
-        config = main.load_config()
+        with open(os.path.join(main.ROOT_DIR, "config.public.yaml"), encoding="utf-8") as defaults:
+            config = yaml.safe_load(defaults)
         self.assertIsNone(voice.find_command("стоп", config["commands"]))

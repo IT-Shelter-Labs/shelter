@@ -247,6 +247,7 @@ for line in sys.stdin:
 
     def test_mobile_ask_auth_and_session(self):
         from shelter_core import companion
+        self.enterContext(patch.object(companion.devices, "STORE", self.root / "devices.json"))
         events=queue.Queue()
         with patch.object(companion,"_token",return_value="test-companion"):
             server=companion.CompanionServer({"companion":{"enabled":True,"port":0,"host":"127.0.0.1"}},events)

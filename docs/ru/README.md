@@ -5,9 +5,9 @@
 ![Обложка Shelter с главным окном, Пиппой, Юки, Джарвисом и Мандзю](../media/shelter-cover-characters.webp)
 
 <p align="center">
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-windows-x64-setup.exe"><img src="../media/download-windows.png" width="190" height="58" alt="Скачать Windows 10/11 x64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-linux-x86_64.tar.gz"><img src="../media/download-linux.png" width="190" height="58" alt="Скачать Linux x86_64"></a>
-  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.11/Shelter-0.1.0-alpha.11-android-test.apk"><img src="../media/download-android.png" width="190" height="58" alt="Скачать Shelter для Android"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.12/Shelter-0.1.0-alpha.12-windows-x64-setup.exe"><img src="../media/download-windows.png" width="190" height="58" alt="Скачать Windows 10/11 x64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.12/Shelter-0.1.0-alpha.12-linux-x86_64.tar.gz"><img src="../media/download-linux.png" width="190" height="58" alt="Скачать Linux x86_64"></a>
+  <a href="https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.12/Shelter-0.1.0-alpha.12-android-test.apk"><img src="../media/download-android.png" width="190" height="58" alt="Скачать Shelter для Android"></a>
 </p>
 
 [Архив игровых модов](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.3/Shelter-0.1.0-alpha.3-game-mods.zip) · [Веса голоса Джарвиса v4](https://github.com/IT-Shelter-Labs/shelter/releases/download/v0.1.0-alpha.5/Shelter-Jarvis-voice-v4.safetensors) · [Все выпуски](https://github.com/IT-Shelter-Labs/shelter/releases)

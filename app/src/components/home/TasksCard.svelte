@@ -4,12 +4,11 @@
   // Задачи помощника: что выполняется, итог и «Сохранить как сценарий» для удачных.
   import { onMount } from "svelte";
   import { Save, Square, CircleCheck, CircleAlert, LoaderCircle, CircleSlash } from "@lucide/svelte";
-  import { app, navigate, refreshAssistant, toastError } from "../../lib/store.svelte";
+  import { app, navigate, observeAssistant, toastError } from "../../lib/store.svelte";
   import { api } from "../../lib/api";
-  import { poll } from "../../lib/poll";
   import { drafts } from "../../lib/drafts.svelte";
 
-  onMount(() => poll(() => refreshAssistant(), 4000));
+  onMount(observeAssistant);
   const runs = $derived((app.assistant?.runs ?? []).slice(0, 5));
   const labels: Record<string, string> = { queued: "в очереди", running: "выполняю", done: "готово", failed: "ошибка", cancelled: "остановлено", interrupted: "прервано" };
 

@@ -20,6 +20,9 @@ export const app = $state({
   user: {} as Record<string, any>,
   dirty: false, // настройки сохранены, но ядро ещё работает со старыми
   dirtyReasons: [] as string[], // что именно ждёт перезапуска
+  saving: false,
+  saveError: "",
+  applying: false,
   scenarios: null as (import("./api").ScenarioSnapshot & { choices?: any }) | null,
   toasts: [] as { id: number; kind: "info" | "success" | "error"; text: string }[],
 });
@@ -51,10 +54,26 @@ export function get<T = any>(path: string, fallback?: T): T {
 }
 
 let saveChain: Promise<void> = Promise.resolve();
+let editRevision = 0;
+let restartRevision = 0;
 function persist() {
   const snapshot = $state.snapshot(app.user);
+  const revision = editRevision;
+  app.saving = true;
   saveChain = saveChain.catch(() => {}).then(() => api.saveSettings(snapshot));
-  return saveChain;
+  const write = saveChain;
+  return write.then(() => {
+    if (write === saveChain && revision === editRevision) {
+      app.saveError = "";
+      app.saving = false;
+    }
+  }, error => {
+    if (write === saveChain && revision === editRevision) {
+      app.saveError = errorText(error) || "Ошибка сохранения";
+      app.saving = false;
+    }
+    throw error;
+  });
 }
 
 // Что окно применяет само (оформление), что ядро перечитывает на ходу, что требует перезапуска.
@@ -85,10 +104,13 @@ export function set(path: string, value: unknown, apply = true) {
   if (path.startsWith("ui.")) themeHook?.();
   const live = LIVE.some((p) => path.startsWith(p));
   if (apply && !live) {
+    restartRevision++;
     app.dirty = true;
     const reason = RESTART_REASONS.find(([p]) => path.startsWith(p))?.[1] ?? "основные настройки";
     if (!app.dirtyReasons.includes(reason)) app.dirtyReasons.push(reason);
   }
+  editRevision++;
+  app.saving = true;
   settingsSave.schedule(apply && live);
 }
 
@@ -101,6 +123,7 @@ function applyLive() {
       if (r.applied.length) toast("Применено без перезапуска", "success");
     } catch {
       // Старое ядро без этого адреса — тогда как раньше, через перезапуск.
+      restartRevision++;
       app.dirty = true;
       if (!app.dirtyReasons.includes("основные настройки")) app.dirtyReasons.push("основные настройки");
     }
@@ -113,13 +136,23 @@ export async function saveNow() {
 
 /** Применить сохранённые настройки: ядро перезапускается (~10 с). */
 export async function applySettings() {
-  await settingsSave.flush(false);
-  if (app.core?.running) {
-    await api.coreRestart();
-    toast("Применяю настройки — Джарвис перезапускается", "info");
+  if (app.applying) return;
+  app.applying = true;
+  const revision = restartRevision;
+  try {
+    await settingsSave.flush(false);
+    clearTimeout(liveTimer);
+    if (app.core?.running) {
+      await api.coreRestart();
+      toast("Применяю настройки — Джарвис перезапускается", "info");
+    }
+    if (revision === restartRevision) {
+      app.dirty = false;
+      app.dirtyReasons = [];
+    }
+  } finally {
+    app.applying = false;
   }
-  app.dirty = false;
-  app.dirtyReasons = [];
 }
 
 // ---------------------------------------------------------- навигация
@@ -147,15 +180,32 @@ export async function back() {
 // ------------------------------------------------------------- запуск
 
 let stopStatusPolling: (() => void) | undefined;
+let eventDisposers: (() => void)[] = [];
 let refreshing = false;
 let eventError = "";
 
-let assistantRefreshing = false;
-export async function refreshAssistant() {
-  if (assistantRefreshing || !app.status) return;
-  assistantRefreshing = true;
-  try { app.assistant = await api.assistant(); }
-  finally { assistantRefreshing = false; }
+let assistantRevision = 0;
+let observers = 0;
+let stopAssistantPoll: (() => void) | undefined;
+
+export async function refreshAssistant(query = "") {
+  const revision = ++assistantRevision;
+  if (!app.status) return;
+  const snapshot = await api.assistant(query);
+  // Ignore responses from before a conversation switch, search or edit.
+  if (revision === assistantRevision) app.assistant = snapshot;
+}
+
+/** The chat and task cards share a single visibility-aware request loop. */
+export function observeAssistant() {
+  if (++observers === 1) stopAssistantPoll = poll(() => refreshAssistant(), 4000);
+  return () => {
+    if (--observers === 0) {
+      stopAssistantPoll?.();
+      stopAssistantPoll = undefined;
+      assistantRevision++;
+    }
+  };
 }
 
 export async function init() {
@@ -165,7 +215,6 @@ export async function init() {
   app.user = s.user;
   setLanguage(get('ui.language','ru'));
   if (app.user._secret_error) toast(String(app.user._secret_error), "error");
-  app.core = await api.coreState();
   // Polling must work even when an optional event subscription fails.
   stopPolling();
   await refreshStatus();
@@ -199,6 +248,7 @@ export async function init() {
     app.feed.push(event);
     if (app.feed.length > 200) app.feed.splice(0, app.feed.length - 200);
   })]);
+  for (const sub of subscriptions) if (sub.status === "fulfilled") eventDisposers.push(sub.value);
   const errors = subscriptions.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
   eventError = errors.map(r => errorText(r.reason)).join('; ');
   if (eventError) app.connectionError = eventError;
@@ -222,4 +272,5 @@ export async function refreshStatus() {
 export function stopPolling() {
   stopStatusPolling?.();
   stopStatusPolling = undefined;
+  for (const dispose of eventDisposers.splice(0)) dispose();
 }
